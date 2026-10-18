@@ -3,7 +3,7 @@
 Keeps user edits and existing classifications when refreshing transactions.
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from collections import Counter, defaultdict
 
@@ -17,6 +17,27 @@ def _now() -> str:
 
 def _cents(value) -> int:
     return int((Decimal(str(value or 0)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+BRAZIL = timezone(timedelta(hours=-3))  # sem horário de verão desde 2019
+
+
+def local_day(value) -> str:
+    """Dia do calendário no Brasil para o campo `date` da Pluggy.
+
+    A Pluggy manda instantes em UTC (ex.: 2026-09-12T01:02:12Z para uma compra feita às
+    22h02 do dia 11). Datas sem hora, ou em meia-noite UTC, já são o dia certo.
+    """
+    text = str(value or "").strip()
+    if len(text) <= 10 or text[10:].startswith("T00:00:00"):
+        return text[:10]
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text[:10]
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(BRAZIL).date().isoformat()
 
 
 def _day(value):
@@ -152,6 +173,13 @@ def _import_item(client: PluggyClient, user_id: str, connection: dict,
             raw_category = str(transaction.get("category") or "").strip().lower()
             suggested_category = category_map.get((raw_category, kind))
             if previous and previous.get("raw_payload") == transaction:
+                correct_day = local_day(transaction.get("date"))
+                if correct_day and str(previous.get("transaction_date") or "")[:10] != correct_day:
+                    # Corrige datas gravadas com o dia em UTC (compras da noite ficavam no dia seguinte).
+                    (supabase_client.table("transactions").update({"transaction_date": correct_day})
+                     .eq("id", previous["id"]).eq("user_id", user_id).execute())
+                    previous = {**previous, "transaction_date": correct_day}
+                    updated += 1
                 if excluded and not previous.get("excluded_from_income_expense") and not previous.get("user_edited_exclusion"):
                     (supabase_client.table("transactions").update({
                         "transaction_nature": nature,
@@ -188,7 +216,7 @@ def _import_item(client: PluggyClient, user_id: str, connection: dict,
                 "amount_cents": abs(raw_amount), "raw_amount_cents": raw_amount,
                 "transaction_type": previous.get("transaction_type", kind) if previous else kind,
                 "transaction_nature": previous.get("transaction_nature", nature) if previous else nature,
-                "transaction_date": str(transaction.get("date") or "")[:10],
+                "transaction_date": local_day(transaction.get("date")),
                 "payment_method": "card" if account.get("type") == "CREDIT" else "transfer",
                 "is_provision": previous.get("is_provision", False) if previous else False,
                 "is_internal_transfer": previous.get("is_internal_transfer", False) if previous else False,
