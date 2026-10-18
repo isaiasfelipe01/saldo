@@ -7,6 +7,7 @@ from uuid import UUID
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from app.cards import enrich
 from app.config import settings
 from app.current_sync import sync_all
 from app.database import supabase_client
@@ -145,8 +146,9 @@ def delete_category(category_id: UUID, user_id: str = Depends(_user_id)):
 def transactions(month: str = Query(..., pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
                  user_id: str = Depends(_user_id)):
     from app.mobile import _month_transactions
-    return sorted(_month_transactions(user_id, month),
+    rows = sorted(_month_transactions(user_id, month),
                   key=lambda row: (row.get("transaction_date") or "", row["id"]), reverse=True)
+    return [enrich(row) for row in rows]
 
 
 class TransactionEdit(BaseModel):
@@ -198,7 +200,7 @@ def update_transaction(transaction_id: UUID, data: TransactionEdit, user_id: str
         result = query({key: value for key, value in payload.items() if key != "user_edited_exclusion"})
     if not result:
         raise HTTPException(status_code=404, detail="Lançamento não encontrado.")
-    return result[0]
+    return enrich(result[0])
 
 
 @app.get("/financial-accounts")
