@@ -7,6 +7,7 @@ from uuid import UUID
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from app.bills import invalidate, router as bills_router
 from app.cards import enrich
 from app.config import settings
 from app.current_sync import sync_all
@@ -16,6 +17,7 @@ from app.pluggy import PluggyClient, PluggyError
 
 app = FastAPI(title="MeuFinanças API", version="2.0.0")
 app.include_router(mobile_router)
+app.include_router(bills_router)
 
 
 def _client() -> PluggyClient:
@@ -139,6 +141,7 @@ def delete_category(category_id: UUID, user_id: str = Depends(_user_id)):
                 .update({"category_id": None, "updated_at": datetime.now(timezone.utc).isoformat()})
                 .eq("user_id", user_id).in_("category_id", ids).execute().data or [])
     supabase_client.table("categories").delete().eq("user_id", user_id).in_("id", ids).execute()
+    invalidate(user_id)
     return {"deleted": ids, "transactions_uncategorised": len(released)}
 
 
@@ -200,6 +203,7 @@ def update_transaction(transaction_id: UUID, data: TransactionEdit, user_id: str
         result = query({key: value for key, value in payload.items() if key != "user_edited_exclusion"})
     if not result:
         raise HTTPException(status_code=404, detail="Lançamento não encontrado.")
+    invalidate(user_id)
     return enrich(result[0])
 
 
@@ -229,6 +233,7 @@ def update_card_dates(card_id: UUID, data: CardDates, user_id: str = Depends(_us
               .eq("id", str(card_id)).eq("user_id", user_id).execute().data or [])
     if not result:
         raise HTTPException(status_code=404, detail="Cartão não encontrado.")
+    invalidate(user_id, force_refresh=True)
     return result[0]
 
 
@@ -280,7 +285,9 @@ def register_item(data: ItemInput, user_id: str = Depends(_user_id)):
 @app.post("/mobile/sync")
 def sync(user_id: str = Depends(_user_id)):
     try:
-        return sync_all(user_id, _client())
+        result = sync_all(user_id, _client())
+        invalidate(user_id)
+        return result
     except PluggyError as error:
         raise HTTPException(status_code=error.status_code, detail=str(error)) from error
 

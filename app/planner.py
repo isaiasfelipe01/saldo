@@ -1,0 +1,439 @@
+"""Regras do planejamento financeiro: contas do mês, detecção de pagamento, faturas e previsão.
+
+Tudo aqui é puro (sem banco nem rede): recebe linhas já lidas e devolve estruturas simples,
+para que o comportamento possa ser testado sem o Supabase.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from collections import Counter, defaultdict
+from datetime import date, datetime, timedelta, timezone
+from statistics import mean, median, pstdev
+
+from app.cards import bill_month as _payload_bill_month, installment_info
+
+BRAZIL = timezone(timedelta(hours=-3))  # sem horário de verão desde 2019
+SEPARATOR = " / "
+# Saídas que não são gasto: o dinheiro só muda de lugar.
+NOT_SPEND = {"card_bill_payment", "internal_transfer", "investment_transfer"}
+CARD_NATURES = {"credit_card_purchase", "credit_card_refund"}
+
+
+# --------------------------------------------------------------------------- datas
+
+def today_br() -> date:
+    return datetime.now(BRAZIL).date()
+
+
+def first_of(day: date) -> date:
+    return day.replace(day=1)
+
+
+def add_months(day: date, count: int) -> date:
+    """Primeiro dia do mês `count` meses depois (ou antes) do mês de `day`."""
+    year, index = divmod(day.year * 12 + day.month - 1 + count, 12)
+    return date(year, index + 1, 1)
+
+
+def month_key(day: date) -> str:
+    return f"{day.year:04d}-{day.month:02d}"
+
+
+def parse_month(value: str) -> date:
+    year, month = value.split("-")[:2]
+    return date(int(year), int(month), 1)
+
+
+def clamp_day(month: date, day: int) -> date:
+    """O dia pedido dentro do mês; dia 31 em fevereiro vira o último dia."""
+    last = (add_months(month, 1) - timedelta(days=1)).day
+    return month.replace(day=max(1, min(day, last)))
+
+
+def to_date(value) -> date | None:
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except (TypeError, ValueError):
+        return None
+
+
+# --------------------------------------------------------------------------- texto
+
+_PREFIXES = re.compile(
+    r"^(pix (enviado|recebido)|compra no (debito|credito)|pagamento (efetuado|de convenio|de titulo|recebido)|"
+    r"pagto eletron( cobranca)?|pix qr code (estatico|dinamico)( - des)?|transferencia (enviada|recebida)|"
+    r"debito automatico|boleto)\s*[-:]*\s*")
+_STOPWORDS = {"de", "do", "da", "dos", "das", "e", "a", "o", "ltda", "sa", "s", "me", "epp", "eireli", "comercio"}
+# Palavras de operação que não dizem quem é o estabelecimento ("Pagamento Glacai", "Des Fulano Docto").
+_NOISE_WORDS = {"pagamento", "pagto", "pgto", "recebto", "des", "docto", "dcto", "compra", "pix", "debito", "credito"}
+_NOT_A_BILL = re.compile(r"recebto|recebimento|resgate|aplicacao|rendimento|saldo|estorno|transferencia|pagamento recebido")
+
+
+def fold(text) -> str:
+    """Minúsculas, sem acento e com espaços simples: base de toda comparação de texto."""
+    text = unicodedata.normalize("NFKD", str(text or ""))
+    text = "".join(char for char in text if not unicodedata.combining(char)).lower()
+    return " ".join(text.split())
+
+
+def merchant_words(description) -> list[str]:
+    """Palavras do estabelecimento, sem o tipo da operação ("Pix enviado - ...") nem números."""
+    text = fold(description)
+    for _ in range(3):
+        stripped = _PREFIXES.sub("", text).lstrip(" -:")
+        if stripped == text:
+            break
+        text = stripped
+    text = re.sub(r"[^a-z\s]", " ", text.replace("*", " "))
+    return [word for word in text.split() if word not in _STOPWORDS | _NOISE_WORDS and len(word) > 1]
+
+
+def merchant_key(description) -> str:
+    """Chave estável do estabelecimento: a primeira palavra significativa."""
+    words = merchant_words(description)
+    if not words:
+        return fold(description)[:20]
+    return words[0] if len(words[0]) >= 4 or len(words) == 1 else f"{words[0]} {words[1]}"
+
+
+def display_name(description) -> str:
+    words = merchant_words(description)[:3]
+    return " ".join(word.capitalize() for word in words) or str(description or "Conta").strip()[:40]
+
+
+def keywords_of(bill: dict) -> list[str]:
+    words = [fold(word) for word in (bill.get("match_keywords") or []) if fold(word)]
+    return words or [fold(bill.get("name"))]
+
+
+def mentions(description, keywords: list[str]) -> bool:
+    text = fold(description)
+    return any(word and word in text for word in keywords)
+
+
+# --------------------------------------------------------------------------- lançamentos
+
+def prep_tx(row: dict) -> dict:
+    """Linha do banco → estrutura enxuta. `ccm`/`raw_description` vêm do raw_payload da Pluggy."""
+    ccm = row.get("ccm") if isinstance(row.get("ccm"), dict) else {}
+    payload = {"creditCardMetadata": ccm, "descriptionRaw": row.get("raw_description"),
+               "description": row.get("description")}
+    is_card = bool(row.get("credit_card_id")) or bool(ccm)
+    parcel = installment_info(payload) if is_card else None
+    return {
+        "id": str(row["id"]),
+        "description": row.get("description") or "",
+        "amount_cents": abs(int(row.get("amount_cents") or 0)),
+        "date": to_date(row.get("transaction_date")),
+        "type": row.get("transaction_type") or "expense",
+        "nature": row.get("transaction_nature") or "",
+        "category_id": str(row["category_id"]) if row.get("category_id") else None,
+        "account_id": str(row["financial_account_id"]) if row.get("financial_account_id") else None,
+        "card_id": str(row["credit_card_id"]) if row.get("credit_card_id") else None,
+        "excluded": bool(row.get("excluded_from_income_expense")),
+        "provision": bool(row.get("is_provision")),
+        "bill_month": _payload_bill_month(payload) if is_card else None,
+        "inst_number": parcel[0] if parcel else None,
+        "inst_total": parcel[1] if parcel else None,
+    }
+
+
+def spend_value(tx: dict) -> int:
+    """Quanto o lançamento pesa no gasto: compras somam, estornos de cartão abatem, o resto é zero."""
+    if tx["provision"] or tx["excluded"] or tx["nature"] in NOT_SPEND:
+        return 0
+    if tx["nature"] == "credit_card_refund":
+        return -tx["amount_cents"]
+    return tx["amount_cents"] if tx["type"] == "expense" else 0
+
+
+# --------------------------------------------------------------------------- contas do mês
+
+def status_of(occurrence: dict, today: date) -> str:
+    """paid | skipped | overdue | pending, a partir do que está gravado e da data de hoje."""
+    if occurrence["status"] in ("paid", "skipped"):
+        return occurrence["status"]
+    return "overdue" if occurrence["due_date"] < today else "pending"
+
+
+def amount_fits(bill: dict, expected: int, amount: int) -> bool:
+    if expected <= 0:
+        return True
+    if bill["kind"] in ("fixed", "installment"):
+        return abs(amount - expected) <= max(500, int(expected * 0.15))
+    return expected * 0.2 <= amount <= expected * 5  # conta variável: só descarta valores absurdos
+
+
+def match_payments(occurrences: list[dict], bills: dict[str, dict], txs: list[dict],
+                   used: set[str]) -> list[dict]:
+    """Casa pagamentos feitos com as contas pendentes.
+
+    Cada lançamento paga no máximo uma conta. Vale o mais próximo do vencimento; em empate, a conta
+    mais antiga. Não toca em contas já pagas, puladas ou confirmadas à mão.
+    """
+    pairs = []
+    for occurrence in occurrences:
+        bill = bills.get(occurrence["bill_id"])
+        if not bill or bill["kind"] in ("card", "tracker") or occurrence["status"] != "pending":
+            continue
+        words = keywords_of(bill)
+        for tx in txs:
+            if tx["id"] in used or tx["type"] != "expense" or tx["nature"] in ("card_bill_payment", "investment_transfer"):
+                continue
+            if tx["date"] is None or not mentions(tx["description"], words):
+                continue
+            gap = (tx["date"] - occurrence["due_date"]).days
+            if -10 <= gap <= 30 and amount_fits(bill, occurrence["expected_cents"], tx["amount_cents"]):
+                pairs.append((abs(gap), occurrence["due_date"], occurrence["id"], tx))
+    pairs.sort(key=lambda pair: (pair[0], pair[1]))
+    taken_occurrences, found = set(), []
+    for _, _, occurrence_id, tx in pairs:
+        if occurrence_id in taken_occurrences or tx["id"] in used:
+            continue
+        taken_occurrences.add(occurrence_id)
+        used.add(tx["id"])
+        found.append({"occurrence_id": occurrence_id, "transaction_id": tx["id"],
+                      "paid_cents": tx["amount_cents"], "paid_on": tx["date"]})
+    return found
+
+
+def match_card_payments(occurrences: list[dict], bills: dict[str, dict], cards: dict[str, dict],
+                        txs: list[dict], used: set[str]) -> list[dict]:
+    """Pagamentos de fatura: entradas "pagamento" na conta do próprio cartão perto do vencimento.
+
+    Pagamentos parciais se somam; a fatura só é dada como paga quando cobre (quase) todo o valor.
+    """
+    payments = [tx for tx in txs if tx["nature"] == "card_bill_payment" and tx["id"] not in used and tx["date"]]
+    candidates = []
+    for occurrence in occurrences:
+        bill = bills.get(occurrence["bill_id"])
+        card = cards.get(bill["credit_card_id"]) if bill and bill["kind"] == "card" else None
+        if not card or occurrence["status"] != "pending":
+            continue
+        for tx in payments:
+            if tx["card_id"] != card["id"] and tx["account_id"] != card.get("financial_account_id"):
+                continue
+            gap = (tx["date"] - occurrence["due_date"]).days
+            if -25 <= gap <= 15:
+                candidates.append((abs(gap), occurrence["due_date"], occurrence["id"], tx))
+    candidates.sort(key=lambda pair: (pair[0], pair[1]))
+    assigned: dict[str, list[dict]] = defaultdict(list)
+    spent = set()
+    for _, _, occurrence_id, tx in candidates:
+        if tx["id"] in spent:
+            continue
+        spent.add(tx["id"])
+        assigned[occurrence_id].append(tx)
+    by_id = {occurrence["id"]: occurrence for occurrence in occurrences}
+    found = []
+    for occurrence_id, rows in assigned.items():
+        paid = sum(row["amount_cents"] for row in rows)
+        expected = by_id[occurrence_id]["expected_cents"]
+        settled = paid >= expected * 0.9 or expected - paid <= 2000
+        biggest = max(rows, key=lambda row: row["amount_cents"])
+        used.update(row["id"] for row in rows)
+        found.append({"occurrence_id": occurrence_id, "transaction_id": biggest["id"], "paid_cents": paid,
+                      "paid_on": max(row["date"] for row in rows), "settled": settled})
+    return found
+
+
+# --------------------------------------------------------------------------- cartões
+
+def due_shift(card: dict) -> int:
+    """1 quando o vencimento cai no mês seguinte ao fechamento (vence dia 10, fecha dia 29)."""
+    closing, due = card.get("closing_day"), card.get("due_day")
+    return 1 if closing and due and due < closing else 0
+
+
+def bill_month_of(tx: dict, card: dict, fallback: str) -> str:
+    """Mês do vencimento da fatura em que a compra entra.
+
+    A Pluggy rotula a fatura pelo mês do fechamento; sem rótulo, calcula pelos dias do cartão.
+    """
+    if tx["bill_month"]:
+        return month_key(add_months(parse_month(tx["bill_month"]), due_shift(card)))
+    closing, due, day = card.get("closing_day"), card.get("due_day"), tx["date"]
+    if closing and due and day:
+        return month_key(add_months(first_of(day), (1 if day.day > closing else 0) + due_shift(card)))
+    return fallback
+
+
+def card_purchases(card_id: str, txs: list[dict]) -> list[dict]:
+    return [tx for tx in txs if tx["card_id"] == card_id and tx["nature"] in CARD_NATURES and not tx["provision"]]
+
+
+def bill_value(tx: dict) -> int:
+    return -tx["amount_cents"] if tx["nature"] == "credit_card_refund" else tx["amount_cents"]
+
+
+def closing_date(card: dict, month: str) -> date | None:
+    """Dia em que a fatura de `month` (mês do vencimento) fecha."""
+    closing, due = card.get("closing_day"), card.get("due_day")
+    if not closing:
+        return None
+    return clamp_day(add_months(parse_month(month), -due_shift(card)), closing)
+
+
+def card_fallback_month(card: dict, purchases: list[dict], today: date) -> str:
+    """Fatura assumida para compras sem rótulo nem datas do cartão: a mais recente que o banco informou."""
+    known = [tx["bill_month"] for tx in purchases if tx["bill_month"]]
+    return month_key(add_months(parse_month(max(known)), due_shift(card))) if known else month_key(today)
+
+
+def installment_plans(card: dict, purchases: list[dict], today: date) -> list[dict]:
+    """Compras parceladas em andamento no cartão, com o mês de cada parcela (vista ou projetada)."""
+    fallback = card_fallback_month(card, purchases, today)
+    groups = defaultdict(list)
+    for tx in purchases:
+        if tx["inst_total"] and tx["inst_number"]:
+            groups[(fold(tx["description"]), tx["inst_total"], tx["amount_cents"])].append(tx)
+    current = month_key(today)
+    plans = []
+    for (_, total, amount), rows in groups.items():
+        seen = {}
+        for tx in rows:
+            seen[tx["inst_number"]] = bill_month_of(tx, card, fallback)
+        anchor = max(seen)
+        base = parse_month(seen[anchor])
+        months = {number: seen.get(number) or month_key(add_months(base, number - anchor))
+                  for number in range(1, total + 1)}
+        remaining = [number for number, month in months.items() if month >= current]
+        if not remaining:
+            continue
+        plans.append({
+            "source": "card", "card_id": card["id"], "name": display_name(rows[0]["description"]) or "Compra parcelada",
+            "installment_cents": amount, "total": total,
+            "number": min(remaining), "remaining": len(remaining), "remaining_cents": amount * len(remaining),
+            "next_month": months[min(remaining)], "final_month": months[total],
+            "months": months, "seen": sorted(seen),
+        })
+    plans.sort(key=lambda plan: (plan["final_month"], -plan["installment_cents"]))
+    return plans
+
+
+def variable_average(card: dict, purchases: list[dict], today: date) -> int:
+    """Gasto à vista que costuma cair numa fatura: média das últimas faturas já fechadas."""
+    fallback = card_fallback_month(card, purchases, today)
+    totals: dict[str, int] = defaultdict(int)
+    for tx in purchases:
+        if not tx["inst_total"]:
+            totals[bill_month_of(tx, card, fallback)] += bill_value(tx)
+    closed = sorted(month for month in totals if month < month_key(today))[-3:]
+    return int(mean(max(totals[month], 0) for month in closed)) if closed else 0
+
+
+def card_months(card: dict, purchases: list[dict], plans: list[dict], today: date, count: int,
+                hint: tuple[str, int] | None = None) -> list[dict]:
+    """Fatura de cada mês: o que já está lançado, parcelas ainda não lançadas e uma estimativa.
+
+    `hint` é (mês, valor) da fatura que o próprio cartão informa; vale como piso do que já está lançado.
+    """
+    fallback = card_fallback_month(card, purchases, today)
+    posted: dict[str, int] = defaultdict(int)
+    variable_posted: dict[str, int] = defaultdict(int)
+    for tx in purchases:
+        month = bill_month_of(tx, card, fallback)
+        posted[month] += bill_value(tx)
+        if not tx["inst_total"]:
+            variable_posted[month] += bill_value(tx)
+    average = variable_average(card, purchases, today)
+    limit = int(card.get("limit_total_cents") or 0)
+    if limit > 0:
+        average = min(average, limit)  # ninguém gasta mais do que o limite numa fatura
+    start = add_months(first_of(today), -1)
+    out = []
+    for offset in range(count):
+        month = month_key(add_months(start, offset))
+        projected = sum(plan["installment_cents"] for plan in plans
+                        if month >= month_key(today)
+                        and any(m == month and n not in plan["seen"] for n, m in plan["months"].items()))
+        closes = closing_date(card, month)
+        is_open = month > month_key(today) or (month == month_key(today) and (closes is None or today <= closes))
+        estimated = max(0, average - variable_posted.get(month, 0)) if is_open else 0
+        posted_total = max(posted.get(month, 0), 0)
+        if hint and hint[0] == month and hint[1] > posted_total:
+            posted_total = hint[1]
+        out.append({"month": month, "posted_cents": posted_total, "installments_cents": projected,
+                    "estimated_cents": estimated, "total_cents": posted_total + projected + estimated, "open": is_open})
+    return out
+
+
+# --------------------------------------------------------------------------- acompanhamentos (mercado etc.)
+
+def family_ids(category_id: str | None, categories: list[dict]) -> set[str]:
+    """A categoria e, se for principal, todas as suas subcategorias."""
+    target = next((row for row in categories if str(row["id"]) == category_id), None)
+    if not target:
+        return set()
+    name = target.get("name") or ""
+    ids = {str(target["id"])}
+    if SEPARATOR not in name:
+        ids |= {str(row["id"]) for row in categories
+                if row.get("type") == target.get("type") and (row.get("name") or "").startswith(name + SEPARATOR)}
+    return ids
+
+
+def tracker_matches(bill: dict, tx: dict, categories_in: set[str]) -> bool:
+    if bill.get("category_id") and tx["category_id"] in categories_in:
+        return True
+    words = [fold(word) for word in (bill.get("match_keywords") or []) if fold(word)]
+    return bool(words) and mentions(tx["description"], words)
+
+
+def tracker_series(bill: dict, txs: list[dict], categories: list[dict], today: date, months: int = 6) -> dict:
+    """Gasto do acompanhamento mês a mês, a média dos três meses anteriores e o ritmo do mês atual."""
+    ids = family_ids(str(bill["category_id"]) if bill.get("category_id") else None, categories)
+    per_month: dict[str, int] = defaultdict(int)
+    for tx in txs:
+        if tx["date"] and tracker_matches(bill, tx, ids):
+            per_month[month_key(tx["date"])] += spend_value(tx)
+    current = month_key(today)
+    keys = [month_key(add_months(first_of(today), -back)) for back in range(months - 1, -1, -1)]
+    previous = [per_month.get(key, 0) for key in keys[:-1]][-3:]
+    spent = per_month.get(current, 0)
+    days = (add_months(first_of(today), 1) - first_of(today)).days
+    pace = int(spent / max(today.day, 1) * days) if spent > 0 else 0
+    return {"months": [{"month": key, "spent_cents": per_month.get(key, 0)} for key in keys],
+            "spent_cents": spent, "average_cents": int(mean(previous)) if previous else 0,
+            "projected_cents": pace}
+
+
+# --------------------------------------------------------------------------- sugestões
+
+def suggest_bills(txs: list[dict], bills: list[dict], today: date) -> list[dict]:
+    """Gastos que se repetem todo mês e ainda não estão cadastrados, para o usuário aceitar com um toque."""
+    covered = [word for bill in bills for word in keywords_of(bill)]
+    since = add_months(first_of(today), -5)
+    groups = defaultdict(list)
+    for tx in txs:
+        if (tx["date"] and tx["date"] >= since and tx["type"] == "expense" and not tx["provision"]
+                and tx["nature"] not in NOT_SPEND and tx["nature"] != "card_bill_payment" and not tx["inst_total"]):
+            key = merchant_key(tx["description"])
+            if _NOT_A_BILL.search(fold(tx["description"])):
+                continue
+            if key and not any(word in key or key in word for word in covered):
+                groups[key].append(tx)
+    out = []
+    for key, rows in groups.items():
+        months = {month_key(tx["date"]) for tx in rows}
+        amounts = [tx["amount_cents"] for tx in rows]
+        if len(months) < 3 or mean(amounts) < 1500:
+            continue
+        per_month = len(rows) / len(months)
+        spread = pstdev(amounts) / mean(amounts) if len(amounts) > 1 else 0
+        kind = "tracker" if per_month >= 1.6 else ("fixed" if spread < 0.08 else "variable")
+        latest = max(rows, key=lambda tx: tx["date"])
+        categories = Counter(tx["category_id"] for tx in rows if tx["category_id"])
+        out.append({
+            "name": display_name(latest["description"]), "kind": kind, "keywords": [key],
+            "amount_cents": int(median(amounts)) if kind != "tracker" else int(sum(amounts) / len(months)),
+            "due_day": int(median([tx["date"].day for tx in rows])) if kind != "tracker" else None,
+            "category_id": categories.most_common(1)[0][0] if categories else None,
+            "months": len(months),
+        })
+    out.sort(key=lambda item: (-item["months"], -item["amount_cents"]))
+    return out[:10]
