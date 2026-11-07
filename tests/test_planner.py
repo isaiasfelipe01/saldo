@@ -231,3 +231,102 @@ def test_suggestions_ignore_receipts_and_operation_words():
     names = {s["name"] for s in pl.suggest_bills(rows, [], today)}
 
     assert names == {"Glacai"}
+
+
+def raw_row(id, description, amount, day, nature, type="income", card="card", category="Shopping"):
+    return {"id": id, "description": description, "amount_cents": amount, "transaction_date": day,
+            "transaction_type": type, "transaction_nature": nature, "credit_card_id": card, "raw_category": category}
+
+
+def test_card_payments_mislabelled_as_refunds_are_payments():
+    for description in ("PAGTO ANTECIPADO PIX", "PAGAMENTO ON LINE", "PAGTO. POR DEB EM C/C"):
+        assert pl.prep_tx(raw_row("a", description, 100, "2026-11-05", "credit_card_refund"))["nature"] == "card_bill_payment"
+    assert pl.prep_tx(raw_row("b", "Pagamento recebido", 100, "2026-11-05", "unknown", category="Credit card payment"))["nature"] == "card_bill_payment"
+
+
+def test_real_refunds_stay_refunds():
+    assert pl.prep_tx(raw_row("c", "ESTORNO COMPRA LOJA", 100, "2026-11-05", "credit_card_refund"))["nature"] == "credit_card_refund"
+    assert pl.prep_tx(raw_row("d", "PAGAMENTO ON LINE", 100, "2026-11-05", "credit_card_purchase", type="expense"))["nature"] == "credit_card_purchase"
+
+
+def test_payment_does_not_reduce_the_bill():
+    today = date(2026, 11, 6)
+    neo = {"id": "card", "closing_day": 29, "due_day": 10, "limit_total_cents": 25000}
+    rows = [purchase("a", 24195, "2026-10-03")]
+    payment = pl.prep_tx(raw_row("p", "PAGTO ANTECIPADO PIX", 24195, "2026-11-05", "credit_card_refund"))
+    purchases = pl.card_purchases("card", rows + [{**payment, "card_id": "card"}])
+    months = {m["month"]: m for m in pl.card_months(neo, purchases, [], today, count=3)}
+
+    assert months["2026-11"]["posted_cents"] == 24195
+
+
+def test_duplicate_payment_lines_count_once():
+    bills = {"b": {"id": "b", "kind": "card", "credit_card_id": "card"}}
+    occurrences = [occurrence("o", "b", "2026-11-10", 24195)]
+    a = tx("1", "Pagamento recebido", 24195, "2026-11-05", nature="card_bill_payment", type="income", card_id="card")
+    b = tx("2", "PAGTO ANTECIPADO PIX", 24195, "2026-11-05", nature="card_bill_payment", type="income", card_id="card")
+    found = pl.match_card_payments(occurrences, bills, {"card": {"id": "card"}}, [a, b], set())
+
+    assert found[0]["paid_cents"] == 24195 and found[0]["settled"]
+
+
+def test_trusted_dates_decide_the_bill_over_the_bank_label():
+    gold = {"id": "card", "closing_day": 4, "due_day": 10}
+    # O banco rotula 29/10 e 30/10 com meses diferentes, mas as duas compras caem na fatura que vence em 10/11.
+    a = purchase("a", 33992, "2026-10-29", bill="2026-10")
+    b = purchase("b", 2850, "2026-10-30", bill="2026-11")
+
+    assert pl.bill_month_of(a, gold, "2026-10") == pl.bill_month_of(b, gold, "2026-10") == "2026-11"
+
+
+def test_label_still_rules_installments_and_untrusted_dates():
+    gold = {"id": "card", "closing_day": 4, "due_day": 10}
+    parcel = purchase("p", 4559, "2026-10-18", bill="2026-12", number=2, total=10)
+    same_day = {"id": "card", "closing_day": 1, "due_day": 1}
+
+    assert pl.bill_month_of(parcel, gold, "2026-10") == "2026-12"
+    assert pl.bill_month_of(purchase("q", 100, "2026-10-29", bill="2026-11"), same_day, "2026-10") == "2026-11"
+
+
+def test_bill_closes_a_day_after_the_closing_date():
+    gold = {"id": "card", "closing_day": 4, "due_day": 10}
+
+    assert not pl.is_closed(gold, "2026-11", date(2026, 11, 5))
+    assert pl.is_closed(gold, "2026-11", date(2026, 11, 6))
+    assert not pl.is_closed({"id": "card", "closing_day": 1, "due_day": 1}, "2026-11", date(2027, 1, 1))
+
+
+def test_installment_items_list_what_lands_each_month():
+    today = date(2026, 11, 4)
+    rows = [purchase("1", 4559, "2026-10-18", bill="2026-11", number=1, total=3, description="LOJA X"),
+            purchase("2", 4559, "2026-10-18", bill="2026-12", number=2, total=3, description="LOJA X")]
+    plans = pl.installment_plans(CARD, rows, today)
+    months = {m["month"]: m for m in pl.card_months(CARD, rows, plans, today, count=4)}
+
+    assert [(i["number"], i["projected"]) for i in months["2026-12"]["items"]] == [(2, False)]
+    assert [(i["number"], i["projected"]) for i in months["2027-01"]["items"]] == [(3, True)]
+
+
+def test_one_purchase_with_two_descriptions_is_one_plan():
+    today = date(2026, 11, 6)
+    first = purchase("1", 4564, "2026-10-18", bill="2026-11", number=1, total=10, description="MERCADOLIVRE*MERCADOLIVRE")
+    rest = [purchase(f"r{n}", 4559, "2026-10-18", bill=f"2026-{11 + n - 1}" if n < 3 else f"2027-0{n - 2}", number=n, total=10,
+                     description="MERCADOLIVRE*MERC") for n in (2, 3, 4)]
+    for row in [first, *rest]:
+        row["purchase_date"] = date(2026, 10, 18)
+    plans = pl.installment_plans(CARD, [first, *rest], today)
+
+    assert len(plans) == 1 and plans[0]["total"] == 10 and plans[0]["seen"] == [1, 2, 3, 4]
+    months = {m["month"]: m for m in pl.card_months(CARD, [first, *rest], plans, today, count=4)}
+    # novembro tem só a parcela 1 (R$ 45,64): nada projetado por cima
+    assert months["2026-11"]["posted_cents"] == 4564 and months["2026-11"]["installments_cents"] == 0
+    assert [(i["number"], i["amount_cents"]) for i in months["2026-11"]["items"]] == [(1, 4564)]
+
+
+def test_different_purchases_on_the_same_day_stay_apart():
+    today = date(2026, 11, 6)
+    a = purchase("a", 4000, "2026-10-18", bill="2026-11", number=1, total=10, description="PADARIA CENTRAL")
+    b = purchase("b", 4000, "2026-10-18", bill="2026-11", number=1, total=10, description="FARMACIA POPULAR")
+    a["purchase_date"] = b["purchase_date"] = date(2026, 10, 18)
+
+    assert len(pl.installment_plans(CARD, [a, b], today)) == 2

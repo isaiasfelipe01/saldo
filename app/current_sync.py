@@ -81,6 +81,10 @@ def _classification(transaction: dict, account_type: str) -> tuple[str, str, boo
     category = str(transaction.get("category") or "").lower()
     payment = any(word in description or word in category for word in
                   ("pagamento fatura", "pagto fatura", "pagto cartão", "pagto cartao", "credit card payment"))
+    # No próprio cartão, o pagamento da fatura chega como entrada com nomes como estes (e não como estorno).
+    if not payment and account_type == "CREDIT" and kind == "income":
+        payment = any(word in description for word in
+                      ("pagto antecipado", "pagamento on line", "pagamento online", "pagto. por deb", "pagamento recebido"))
     operation = str(transaction.get("operationType") or "").upper()
     if category == "same person transfer":
         nature = "internal_transfer"

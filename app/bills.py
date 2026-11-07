@@ -21,7 +21,8 @@ STALE_AFTER = 45  # segundos entre atualizações automáticas (detecção de pa
 HORIZON_BEHIND, HORIZON_AHEAD = 1, 13  # meses gerados antes e depois do mês atual
 TX_COLUMNS = ("id,description,amount_cents,transaction_date,transaction_type,transaction_nature,category_id,"
               "financial_account_id,credit_card_id,excluded_from_income_expense,is_provision,"
-              "ccm:raw_payload->creditCardMetadata,raw_description:raw_payload->>descriptionRaw")
+              "ccm:raw_payload->creditCardMetadata,raw_description:raw_payload->>descriptionRaw,"
+              "raw_category:raw_payload->>category")
 
 _refreshed: dict[str, float] = {}
 _tx_cache: dict[str, tuple[float, list[dict]]] = {}
@@ -137,21 +138,33 @@ def _sync_card_occurrences(user_id: str, bills: list[dict], cards: list[dict], o
         purchases = pl.card_purchases(card_id, txs)
         plans = pl.installment_plans(card, purchases, today)
         for entry in pl.card_months(card, purchases, plans, today, count=4, hint=card_hint(card)):
+            certain = entry["posted_cents"] + entry["installments_cents"]
             month = pl.parse_month(entry["month"])
             due = pl.clamp_day(month, due_day)
             row = existing.get((bill["id"], entry["month"]))
+            closed = pl.is_closed(card, entry["month"], today)
             if row is None:
-                if entry["total_cents"] <= 0 or due < today - timedelta(days=20):
+                if certain <= 0 or due < today - timedelta(days=20):
                     continue
                 supabase_client.table("bill_occurrences").upsert({
                     "user_id": user_id, "bill_id": bill["id"], "due_date": due.isoformat(),
-                    "month": month.isoformat(), "expected_cents": entry["total_cents"],
+                    "month": month.isoformat(), "expected_cents": certain, "locked": closed,
                 }, on_conflict="bill_id,due_date", ignore_duplicates=True).execute()
                 changed = True
-            elif row["status"] == "pending" and (row["expected_cents"] != entry["total_cents"]
+            elif row.get("locked"):
+                continue  # fatura fechada: o valor gravado é o valor da fatura
+            elif closed:
+                # Fechou: grava o valor certo de uma vez. Fatura já paga ou confirmada à mão mantém o valor dela.
+                patch = {"locked": True, "updated_at": _now()}
+                if row["status"] == "pending" or not row["expected_cents"]:
+                    patch.update(expected_cents=certain, due_date=due.isoformat())
+                (supabase_client.table("bill_occurrences").update(patch)
+                 .eq("id", row["id"]).eq("user_id", user_id).execute())
+                changed = True
+            elif row["status"] == "pending" and (row["expected_cents"] != certain
                                                  or row["due_date"] != due.isoformat()):
                 (supabase_client.table("bill_occurrences")
-                 .update({"expected_cents": entry["total_cents"], "due_date": due.isoformat(), "updated_at": _now()})
+                 .update({"expected_cents": certain, "due_date": due.isoformat(), "updated_at": _now()})
                  .eq("id", row["id"]).eq("user_id", user_id).execute())
                 changed = True
     return changed
@@ -209,8 +222,7 @@ def _definition(bill: dict) -> dict:
 
 def dates_suspect(card: dict) -> bool:
     """Datas ausentes ou iguais (fechamento = vencimento) costumam ser valores padrão, não os reais."""
-    return (not card.get("closing_day") or not card.get("due_day")
-            or card.get("closing_day") == card.get("due_day"))
+    return not pl.dates_trusted(card)
 
 
 def _view(row: dict, ctx: dict) -> dict:
@@ -230,7 +242,7 @@ def _view(row: dict, ctx: dict) -> dict:
         "remaining_cents": 0 if status in ("paid", "skipped") else max(row["expected_cents"] - paid, 0),
         "installment_number": row.get("installment_number"), "installment_count": bill.get("installment_count"),
         "category_id": bill.get("category_id"), "credit_card_id": bill.get("credit_card_id"),
-        "needs_dates": needs_dates, "definition": _definition(bill),
+        "needs_dates": needs_dates, "locked": bool(row.get("locked")), "definition": _definition(bill),
     }
 
 
@@ -274,13 +286,20 @@ def _card_view(card: dict, ctx: dict, months: int = 13) -> dict:
         entry["status"] = pl.status_of(row, today) if row else None
         entry["occurrence_id"] = row["id"] if row else None
         entry["paid_cents"] = row.get("paid_cents") if row else None
+        if row and row.get("locked"):
+            total = row["expected_cents"]
+            entry.update(posted_cents=total, installments_cents=0, estimated_cents=0, total_cents=total,
+                         open=False, locked=True)
         entry["due_date"] = (pl.clamp_day(pl.parse_month(entry["month"]), card["due_day"]).isoformat()
                              if card.get("due_day") else None)
-    unpaid = [e for e in entries if e["total_cents"] > 0 and e["status"] not in ("paid", "skipped")
-              and e["month"] >= pl.month_key(pl.add_months(pl.first_of(today), -1))]
-    focus = (unpaid or [e for e in entries if e["month"] == pl.month_key(today)])[0]
-    bill_rows = sorted((tx for tx in purchases if pl.bill_month_of(tx, card, fallback) == focus["month"]),
-                       key=lambda tx: tx["date"] or today, reverse=True)
+    first_month = pl.month_key(pl.add_months(pl.first_of(today), -1))
+    # Fatura em destaque: a próxima que ainda não foi paga. Meses passados sem registro já ficaram para trás.
+    open_entries = [e for e in entries if e["month"] >= first_month and e["status"] not in ("paid", "skipped")
+                    and (e["status"] is not None or (e["due_date"] or "") >= today.isoformat())]
+    focus = (open_entries or [e for e in entries if e["month"] == pl.month_key(today)])[0]
+    bill_rows = sorted(((tx, pl.bill_month_of(tx, card, fallback)) for tx in purchases),
+                       key=lambda pair: pair[0]["date"] or today, reverse=True)
+    bill_rows = [(tx, month) for tx, month in bill_rows if month >= first_month]
     limit = int(card.get("limit_total_cents") or 0)
     available = card.get("limit_available_cents")
     return {
@@ -292,9 +311,10 @@ def _card_view(card: dict, ctx: dict, months: int = 13) -> dict:
         "focus_month": focus["month"], "months": entries,
         "purchases": [{"id": tx["id"], "description": tx["description"], "amount_cents": pl.bill_value(tx),
                        "date": tx["date"].isoformat() if tx["date"] else None, "category_id": tx["category_id"],
-                       "installment_number": tx["inst_number"], "installment_total": tx["inst_total"]}
-                      for tx in bill_rows[:60]],
-        "plans": [{k: v for k, v in plan.items() if k not in ("months", "seen")} for plan in plans],
+                       "installment_number": tx["inst_number"], "installment_total": tx["inst_total"],
+                       "bill_month": month}
+                      for tx, month in bill_rows[:250]],
+        "plans": [{k: v for k, v in plan.items() if k not in ("months", "seen", "amounts")} for plan in plans],
     }
 
 
@@ -382,8 +402,14 @@ def home(user_id: str = Depends(_user_id)):
     this_month = [v for v in views if v["month"] == month]
     attention = [v for v in views if v["status"] == "overdue" or (v["status"] == "pending" and v["days_until"] <= 7)]
     forecast = _forecast(ctx, 4)
+    balance = sum(int(account.get("balance_cents") or 0) for account in _rows("financial_accounts", user_id)
+                  if str(account.get("type", "")).upper() == "BANK")
     return {
         "today": today.isoformat(), "month": month,
+        # Saldo das contas hoje e o que ainda sai até o fim do mês (atrasadas incluídas).
+        "balance_cents": balance,
+        "to_pay_cents": sum(v["remaining_cents"] for v in views
+                            if v["status"] in ("overdue", "pending") and v["month"] <= month),
         "summary": _totals(this_month),
         "overdue": _totals([v for v in views if v["status"] == "overdue"]),
         "attention": attention,
@@ -415,10 +441,10 @@ def installments(user_id: str = Depends(_user_id)):
     for card in ctx["cards"]:
         purchases = pl.card_purchases(str(card["id"]), ctx["txs"])
         for plan in pl.installment_plans(card, purchases, ctx["today"]):
-            for month in plan["months"].values():
+            for number, month in plan["months"].items():
                 if month >= current:
-                    by_month[month] = by_month.get(month, 0) + plan["installment_cents"]
-            plans.append({**{k: v for k, v in plan.items() if k not in ("months", "seen")},
+                    by_month[month] = by_month.get(month, 0) + plan["amounts"].get(number, plan["installment_cents"])
+            plans.append({**{k: v for k, v in plan.items() if k not in ("months", "seen", "amounts")},
                           "card_name": card.get("name")})
     manual = _manual_plans(ctx)
     for plan in manual:

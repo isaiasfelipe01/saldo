@@ -117,6 +117,24 @@ def mentions(description, keywords: list[str]) -> bool:
 
 # --------------------------------------------------------------------------- lançamentos
 
+_PAYMENT_TEXT = re.compile(r"pagto|pgto|pagamento")
+_NOT_PAYMENT = re.compile(r"estorno|reembolso|devolucao|cancelamento|credito de")
+
+
+def is_card_payment(row: dict) -> bool:
+    """Entrada no cartão que na verdade é o pagamento da fatura.
+
+    Os bancos mandam "PAGTO ANTECIPADO PIX", "PAGAMENTO ON LINE" etc. como estorno ou "desconhecido";
+    tratá-los como estorno abate a fatura e a zera depois que o usuário paga.
+    """
+    if row.get("transaction_type") != "income" or row.get("transaction_nature") not in ("credit_card_refund", "unknown", "", None):
+        return False
+    text = fold(row.get("description"))
+    if _NOT_PAYMENT.search(text):
+        return False
+    return fold(row.get("raw_category")) == "credit card payment" or bool(_PAYMENT_TEXT.search(text))
+
+
 def prep_tx(row: dict) -> dict:
     """Linha do banco → estrutura enxuta. `ccm`/`raw_description` vêm do raw_payload da Pluggy."""
     ccm = row.get("ccm") if isinstance(row.get("ccm"), dict) else {}
@@ -130,7 +148,7 @@ def prep_tx(row: dict) -> dict:
         "amount_cents": abs(int(row.get("amount_cents") or 0)),
         "date": to_date(row.get("transaction_date")),
         "type": row.get("transaction_type") or "expense",
-        "nature": row.get("transaction_nature") or "",
+        "nature": "card_bill_payment" if is_card and is_card_payment(row) else row.get("transaction_nature") or "",
         "category_id": str(row["category_id"]) if row.get("category_id") else None,
         "account_id": str(row["financial_account_id"]) if row.get("financial_account_id") else None,
         "card_id": str(row["credit_card_id"]) if row.get("credit_card_id") else None,
@@ -139,6 +157,7 @@ def prep_tx(row: dict) -> dict:
         "bill_month": _payload_bill_month(payload) if is_card else None,
         "inst_number": parcel[0] if parcel else None,
         "inst_total": parcel[1] if parcel else None,
+        "purchase_date": to_date(ccm.get("purchaseDate")),
     }
 
 
@@ -207,7 +226,15 @@ def match_card_payments(occurrences: list[dict], bills: dict[str, dict], cards: 
 
     Pagamentos parciais se somam; a fatura só é dada como paga quando cobre (quase) todo o valor.
     """
-    payments = [tx for tx in txs if tx["nature"] == "card_bill_payment" and tx["id"] not in used and tx["date"]]
+    payments, seen = [], set()
+    for tx in txs:
+        if tx["nature"] != "card_bill_payment" or tx["id"] in used or not tx["date"]:
+            continue
+        # O mesmo pagamento costuma vir duas vezes ("Pagamento recebido" e "PAGTO ANTECIPADO PIX").
+        key = (tx["card_id"] or tx["account_id"], tx["date"], tx["amount_cents"])
+        if key not in seen:
+            seen.add(key)
+            payments.append(tx)
     candidates = []
     for occurrence in occurrences:
         bill = bills.get(occurrence["bill_id"])
@@ -249,16 +276,27 @@ def due_shift(card: dict) -> int:
     return 1 if closing and due and due < closing else 0
 
 
+def dates_trusted(card: dict) -> bool:
+    """Fechamento e vencimento informados e diferentes: o banco costuma repetir um padrão (dia 1 e dia 1)."""
+    closing, due = card.get("closing_day"), card.get("due_day")
+    return bool(closing and due and closing != due)
+
+
 def bill_month_of(tx: dict, card: dict, fallback: str) -> str:
     """Mês do vencimento da fatura em que a compra entra.
 
-    A Pluggy rotula a fatura pelo mês do fechamento; sem rótulo, calcula pelos dias do cartão.
+    Com as datas do cartão confiáveis, vale a data da compra: é o que bate com o valor cobrado.
+    O rótulo da Pluggy (mês do fechamento, nem sempre consistente) serve às parcelas futuras, que
+    carregam a data da compra original, e a cartões sem datas confiáveis.
     """
-    if tx["bill_month"]:
-        return month_key(add_months(parse_month(tx["bill_month"]), due_shift(card)))
     closing, due, day = card.get("closing_day"), card.get("due_day"), tx["date"]
+    by_label = bool(tx["bill_month"]) and (tx["inst_total"] or not dates_trusted(card) or not day)
+    if by_label:
+        return month_key(add_months(parse_month(tx["bill_month"]), due_shift(card)))
     if closing and due and day:
         return month_key(add_months(first_of(day), (1 if day.day > closing else 0) + due_shift(card)))
+    if tx["bill_month"]:
+        return month_key(add_months(parse_month(tx["bill_month"]), due_shift(card)))
     return fallback
 
 
@@ -291,25 +329,38 @@ def installment_plans(card: dict, purchases: list[dict], today: date) -> list[di
     for tx in purchases:
         if tx["inst_total"] and tx["inst_number"]:
             groups[(fold(tx["description"]), tx["inst_total"], tx["amount_cents"])].append(tx)
+    # Uma mesma compra costuma chegar com duas descrições ("MERCADOLIVRE*MERCADOLIVRE" na parcela 1 e
+    # "MERCADOLIVRE*MERC" nas outras) e valores que diferem em centavos. Contá-las separadas dobra as parcelas.
+    # Mesmo estabelecimento, mesmo total de parcelas e mesma data de compra = mesma compra.
+    merged: dict[tuple, list[dict]] = {}
+    for key, rows in groups.items():
+        bought = next((tx["purchase_date"] for tx in rows if tx.get("purchase_date")), None)
+        signature = (merchant_key(rows[0]["description"]), key[1], bought) if bought else key
+        merged.setdefault(signature, []).extend(rows)
     current = month_key(today)
     plans = []
-    for (_, total, amount), rows in groups.items():
-        seen = {}
-        for tx in rows:
+    for rows in merged.values():
+        total = rows[0]["inst_total"]
+        seen, amounts = {}, {}
+        for tx in sorted(rows, key=lambda row: row["inst_number"]):
             seen[tx["inst_number"]] = bill_month_of(tx, card, fallback)
+            amounts[tx["inst_number"]] = tx["amount_cents"]
         anchor = max(seen)
+        amount = amounts[anchor]  # parcelas ainda não lançadas seguem o valor da mais recente
         base = parse_month(seen[anchor])
         months = {number: seen.get(number) or month_key(add_months(base, number - anchor))
                   for number in range(1, total + 1)}
         remaining = [number for number, month in months.items() if month >= current]
         if not remaining:
             continue
+        latest = next(tx for tx in rows if tx["inst_number"] == anchor)
         plans.append({
-            "source": "card", "card_id": card["id"], "name": display_name(rows[0]["description"]) or "Compra parcelada",
+            "source": "card", "card_id": card["id"], "name": display_name(latest["description"]) or "Compra parcelada",
             "installment_cents": amount, "total": total,
-            "number": min(remaining), "remaining": len(remaining), "remaining_cents": amount * len(remaining),
+            "number": min(remaining), "remaining": len(remaining),
+            "remaining_cents": sum(amounts.get(number, amount) for number in remaining),
             "next_month": months[min(remaining)], "final_month": months[total],
-            "months": months, "seen": sorted(seen),
+            "months": months, "seen": sorted(seen), "amounts": amounts,
         })
     plans.sort(key=lambda plan: (plan["final_month"], -plan["installment_cents"]))
     return plans
@@ -345,21 +396,31 @@ def card_months(card: dict, purchases: list[dict], plans: list[dict], today: dat
     if limit > 0:
         average = min(average, limit)  # ninguém gasta mais do que o limite numa fatura
     start = add_months(first_of(today), -1)
+    current = month_key(today)
     out = []
     for offset in range(count):
         month = month_key(add_months(start, offset))
-        projected = sum(plan["installment_cents"] for plan in plans
-                        if month >= month_key(today)
-                        and any(m == month and n not in plan["seen"] for n, m in plan["months"].items()))
-        closes = closing_date(card, month)
-        is_open = month > month_key(today) or (month == month_key(today) and (closes is None or today <= closes))
+        items = [{"name": plan["name"], "number": number, "total": plan["total"],
+                  "amount_cents": plan["amounts"].get(number, plan["installment_cents"]), "projected": number not in plan["seen"]}
+                 for plan in plans for number, m in plan["months"].items()
+                 if m == month and (number in plan["seen"] or month >= current)]
+        projected = sum(item["amount_cents"] for item in items if item["projected"])
+        closes = closing_date(card, month) if dates_trusted(card) else None
+        is_open = month >= current if closes is None else today <= closes
         estimated = max(0, average - variable_posted.get(month, 0)) if is_open else 0
         posted_total = max(posted.get(month, 0), 0)
         if hint and hint[0] == month and hint[1] > posted_total:
             posted_total = hint[1]
         out.append({"month": month, "posted_cents": posted_total, "installments_cents": projected,
-                    "estimated_cents": estimated, "total_cents": posted_total + projected + estimated, "open": is_open})
+                    "estimated_cents": estimated, "total_cents": posted_total + projected + estimated, "open": is_open,
+                    "closing_date": closes.isoformat() if closes else None, "locked": False, "items": items})
     return out
+
+
+def is_closed(card: dict, month: str, today: date) -> bool:
+    """A fatura já fechou e deu tempo de os últimos lançamentos chegarem (1 dia depois do fechamento)."""
+    closes = closing_date(card, month) if dates_trusted(card) else None
+    return closes is not None and today > closes + timedelta(days=1)
 
 
 # --------------------------------------------------------------------------- acompanhamentos (mercado etc.)
