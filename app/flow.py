@@ -278,6 +278,16 @@ def living_cost_forecast(txs: list[dict], today: date, ids: set[str]) -> dict:
             "remaining_cents": expected - actual, "months_used": len(history)}
 
 
+def living_cost_history(txs: list[dict], today: date, ids: set[str], months: int = 6) -> list[dict]:
+    """Custo de vida dos últimos `months` meses, do mais antigo ao atual (o atual ainda está em andamento)."""
+    first = pl.first_of(today)
+    out = []
+    for back in range(months - 1, -1, -1):
+        month = pl.add_months(first, -back)
+        out.append({"month": pl.month_key(month), "cents": month_living_cost(txs, month, ids)})
+    return out
+
+
 def spend_rows(txs: list[dict], month: date, category_names: dict[str, str], living: set[str], outside: set[str],
                skip: set[str]) -> list[dict]:
     """Gastos do mês, um por compra, para a lista do Fluxo.

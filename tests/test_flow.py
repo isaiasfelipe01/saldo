@@ -212,6 +212,19 @@ def test_living_cost_average_ignores_months_without_any_transaction_and_refunds_
     assert forecast["baseline_cents"] == 80000 and forecast["months_used"] == 1
 
 
+def test_living_cost_history_lists_the_last_six_months_oldest_first():
+    ids = {"mercado"}
+    txs = [tx("a", "Mercado", 100000, "2026-06-10", category_id="mercado"),
+           tx("b", "Mercado", 200000, "2026-09-10", category_id="mercado"),
+           tx("c", "Cinema", 5000, "2026-09-11", category_id="lazer"),
+           tx("d", "Mercado", 300000, "2026-11-03", category_id="mercado"),
+           tx("e", "Mercado", 999, "2026-05-31", category_id="mercado")]          # fora da janela de 6 meses
+    history = fl.living_cost_history(txs, TODAY, ids)
+
+    assert [h["month"] for h in history] == ["2026-06", "2026-07", "2026-08", "2026-09", "2026-10", "2026-11"]
+    assert [h["cents"] for h in history] == [100000, 0, 0, 200000, 0, 300000]
+
+
 def test_categories_flagged_as_living_cost_and_outside_spending():
     categories = [{"id": "m", "name": "Moradia", "type": "expense", "living_cost": True},
                   {"id": "l", "name": "Lazer", "type": "expense", "living_cost": False},

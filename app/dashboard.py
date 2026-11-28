@@ -73,7 +73,9 @@ def dashboard(days: int = Query(5, ge=1, le=30), user_id: str = Depends(_user_id
     cycle = fl.payment_cycle(views, today, days)
     # A previsão olha o fim do mês: entradas que ainda chegam e o custo de vida que ainda falta gastar.
     month_end = pl.add_months(pl.first_of(today), 1) - timedelta(days=1)
-    living = fl.living_cost_forecast(ctx["txs"], today, fl.living_cost_ids(categories))
+    living_ids = fl.living_cost_ids(categories)
+    living = {**fl.living_cost_forecast(ctx["txs"], today, living_ids),
+              "history": fl.living_cost_history(ctx["txs"], today, living_ids)}
     expected_in = fl.expected_until(today, month_end, incomes, ctx["txs"], names)
     month = pl.month_key(today)
     paid = [v for v in views if v["month"] == month and v["status"] in ("paid", "skipped")]
