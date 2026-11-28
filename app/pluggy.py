@@ -8,6 +8,7 @@ category/description edits).
 from __future__ import annotations
 
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Iterable, Optional
@@ -19,6 +20,33 @@ from app.database import supabase_client
 
 
 PLUGGY_API_URL = "https://api.pluggy.ai"
+
+
+# A Pluggy responde 502/503/504 de vez em quando (o gateway deles, não a sua conta): quase sempre
+# basta tentar de novo. Só se repete o que é seguro repetir (leitura e login), poucas vezes e
+# dentro de um orçamento de tempo, para uma sincronização não ficar presa numa Pluggy fora do ar.
+_RETRY_STATUS = frozenset({429, 502, 503, 504})
+_RETRY_DELAYS = (0.7, 1.8)
+_RETRY_BUDGET_SECONDS = 25.0
+
+
+def _send_with_retries(send, *, retry: bool, sleep=time.sleep, clock=time.monotonic):
+    """Chama `send()` e repete se a rede falhar ou a Pluggy devolver um erro passageiro."""
+    started = clock()
+    for attempt in range(len(_RETRY_DELAYS) + 1):
+        try:
+            response = send()
+        except httpx.HTTPError:
+            if not retry or _out_of_tries(attempt, started, clock):
+                raise
+        else:
+            if not retry or response.status_code not in _RETRY_STATUS or _out_of_tries(attempt, started, clock):
+                return response
+        sleep(_RETRY_DELAYS[attempt])
+
+
+def _out_of_tries(attempt: int, started: float, clock) -> bool:
+    return attempt >= len(_RETRY_DELAYS) or clock() - started > _RETRY_BUDGET_SECONDS
 
 
 class PluggyError(Exception):
@@ -53,13 +81,16 @@ class PluggyClient:
             raise PluggyError("A Pluggy retornou um endereço de sincronização inválido.")
 
         try:
-            response = httpx.request(
-                method,
-                url,
-                params=params,
-                json=json,
-                headers={"X-API-KEY": api_key, "Accept": "application/json"},
-                timeout=30.0,
+            response = _send_with_retries(
+                lambda: httpx.request(
+                    method,
+                    url,
+                    params=params,
+                    json=json,
+                    headers={"X-API-KEY": api_key, "Accept": "application/json"},
+                    timeout=30.0,
+                ),
+                retry=method.upper() == "GET",
             )
         except httpx.HTTPError as exc:
             raise PluggyError("Não foi possível acessar a Pluggy agora.") from exc
@@ -84,10 +115,13 @@ class PluggyClient:
             if self._api_key and datetime.now(timezone.utc) < self._expires_at:
                 return self._api_key
             try:
-                response = httpx.post(
-                    f"{PLUGGY_API_URL}/auth",
-                    json={"clientId": self.client_id, "clientSecret": self.client_secret},
-                    timeout=20.0,
+                response = _send_with_retries(
+                    lambda: httpx.post(
+                        f"{PLUGGY_API_URL}/auth",
+                        json={"clientId": self.client_id, "clientSecret": self.client_secret},
+                        timeout=20.0,
+                    ),
+                    retry=True,
                 )
                 response.raise_for_status()
                 self._api_key = response.json()["apiKey"]
