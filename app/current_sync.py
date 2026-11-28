@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from collections import Counter, defaultdict
 
+from app import rules
 from app.database import supabase_client
 from app.pluggy import PluggyClient
 
@@ -325,6 +326,10 @@ def sync_all(user_id: str, client: PluggyClient) -> dict:
             supabase_client.table("pluggy_connections").update({
                 "sync_status": "error", "last_sync_error": str(error), "last_sync_at": _now(),
             }).eq("id", connection["id"]).eq("user_id", user_id).execute()
+    try:
+        rules.apply_all(user_id)
+    except Exception:
+        pass  # regras automáticas são um extra: uma falha aqui não pode derrubar a sincronização
     result = {**totals, "institutions_succeeded": succeeded,
               "institutions_failed": len(errors), "errors": errors,
               "status": "success" if not errors else "error", "finished_at": _now()}

@@ -11,6 +11,7 @@ from app.bills import invalidate, router as bills_router
 from app.cards import enrich
 from app.config import settings
 from app.current_sync import sync_all
+from app.dashboard import router as dashboard_router
 from app.database import supabase_client
 from app.mobile import _rows, _user_id, overview, router as mobile_router
 from app.pluggy import PluggyClient, PluggyError
@@ -18,6 +19,7 @@ from app.pluggy import PluggyClient, PluggyError
 app = FastAPI(title="MeuFinanças API", version="2.0.0")
 app.include_router(mobile_router)
 app.include_router(bills_router)
+app.include_router(dashboard_router)
 
 
 def _client() -> PluggyClient:

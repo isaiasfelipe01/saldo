@@ -476,10 +476,10 @@ def suggestions(user_id: str = Depends(_user_id)):
 
 
 @router.get("/reminders")
-def reminders(user_id: str = Depends(_user_id)):
-    """Contas atrasadas ou que vencem em até 2 dias, já descontadas as que o banco mostra pagas."""
+def reminders(days: int = Query(2, ge=0, le=30), user_id: str = Depends(_user_id)):
+    """Contas atrasadas ou que vencem em até `days` dias (2 por padrão), já descontadas as que o banco mostra pagas."""
     ctx = refresh(user_id, force=True)
-    items = [v for v in _views(ctx) if v["status"] in ("overdue", "pending") and v["days_until"] <= 2
+    items = [v for v in _views(ctx) if v["status"] in ("overdue", "pending") and v["days_until"] <= days
              and v["days_until"] >= -60 and v["remaining_cents"] > 0]
     return {"today": ctx["today"].isoformat(), "items": [
         {k: v[k] for k in ("id", "name", "due_date", "days_until", "remaining_cents", "status", "kind")}
