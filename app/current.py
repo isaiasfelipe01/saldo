@@ -115,9 +115,14 @@ def create_category(data: CategoryInput, user_id: str = Depends(_user_id)):
     if data.type not in ("income", "expense"):
         raise HTTPException(status_code=422, detail="Tipo de categoria inválido.")
     name = _clean_name(data.name)
-    _ensure_unique(_rows("categories", user_id), {name}, set())
+    existing = _rows("categories", user_id)
+    _ensure_unique(existing, {name}, set())
+    # Uma subcategoria nasce com a mesma marca de custo de vida da principal.
+    parent = next((row for row in existing if row.get("type") == data.type and SEPARATOR in name
+                   and (row.get("name") or "").casefold() == _main_name(name).casefold()), None)
     result = supabase_client.table("categories").insert({
         "user_id": user_id, "name": name, "type": data.type, "icon": data.icon,
+        "living_cost": bool(parent and parent.get("living_cost")),
     }).execute()
     return result.data[0]
 

@@ -238,6 +238,68 @@ def expected_until(today: date, until: date, incomes: list[dict], txs: list[dict
     return total
 
 
+# --------------------------------------------------------------------------- custo de vida
+
+def living_cost_ids(categories: list[dict]) -> set[str]:
+    """Categorias de despesa marcadas como custo de vida (o gasto essencial que entra na previsão do mês)."""
+    return {str(row["id"]) for row in categories if row.get("living_cost") and row.get("type", "expense") == "expense"}
+
+
+def outside_spending_ids(categories: list[dict]) -> set[str]:
+    """Categorias que não são consumo (investimentos, pagamento de fatura, transferência entre contas)."""
+    return {str(row["id"]) for row in categories
+            if pl.fold((row.get("name") or "").split(pl.SEPARATOR)[0]) in NOT_SPEND_CATEGORIES}
+
+
+def month_living_cost(txs: list[dict], month: date, ids: set[str]) -> int:
+    """Quanto se gastou no mês nas categorias de custo de vida (compras no cartão pela data da compra, estornos abatem)."""
+    return sum(pl.spend_value(tx) for tx in txs
+               if tx["date"] and pl.first_of(tx["date"]) == month and tx["category_id"] in ids)
+
+
+def living_cost_forecast(txs: list[dict], today: date, ids: set[str]) -> dict:
+    """Custo de vida do mês atual: o que já foi, a média dos 3 meses anteriores e o que ainda se espera gastar.
+
+    Esperado = o maior entre o já gasto e a média; ainda previsto = esperado − já gasto (nunca negativo).
+    Só entram na média meses que têm lançamentos, para não puxar a média para baixo antes da conta existir.
+    """
+    month = pl.first_of(today)
+    actual = month_living_cost(txs, month, ids)
+    history = []
+    for back in range(1, 7):
+        previous = pl.add_months(month, -back)
+        if any(tx["date"] and pl.first_of(tx["date"]) == previous for tx in txs):
+            history.append(month_living_cost(txs, previous, ids))
+        if len(history) == 3:
+            break
+    baseline = int(round(sum(history) / len(history))) if history else 0
+    expected = max(actual, baseline)
+    return {"month": pl.month_key(month), "actual_cents": actual, "baseline_cents": baseline, "expected_cents": expected,
+            "remaining_cents": expected - actual, "months_used": len(history)}
+
+
+def spend_rows(txs: list[dict], month: date, category_names: dict[str, str], living: set[str], outside: set[str],
+               skip: set[str]) -> list[dict]:
+    """Gastos do mês, um por lançamento, para a lista do Fluxo.
+
+    Ficam de fora os pagamentos de conta (já aparecem como conta), as categorias que não são consumo e os estornos.
+    """
+    rows = []
+    for tx in txs:
+        if not tx["date"] or pl.first_of(tx["date"]) != month or tx["id"] in skip:
+            continue
+        if tx["category_id"] and tx["category_id"] in outside:
+            continue
+        value = pl.spend_value(tx)
+        if value <= 0:
+            continue
+        category = category_names.get(tx["category_id"] or "")
+        rows.append({"id": tx["id"], "type": "gasto", "name": (tx["description"] or "Gasto").strip(), "date": tx["date"].isoformat(),
+                     "cents": value, "status": "spent", "living": bool(tx["category_id"] and tx["category_id"] in living),
+                     "category": category, "card": tx["nature"] in pl.CARD_NATURES})
+    return rows
+
+
 # --------------------------------------------------------------------------- saldo previsto por mês
 
 def _bill_row(view: dict, carried: bool = False) -> dict:
@@ -249,12 +311,17 @@ def _bill_row(view: dict, carried: bool = False) -> dict:
 
 
 def build_flows(today: date, balance_cents: int, views: list[dict], txs: list[dict], incomes: list[dict],
-                category_names: dict[str, str], count: int = FLOW_MONTHS) -> list[dict]:
-    """Para cada mês: o que entra e sai, e o saldo previsto no fim dele.
+                category_names: dict[str, str], living: set[str] | None = None, outside: set[str] | None = None,
+                skip: set[str] | None = None, count: int = FLOW_MONTHS) -> list[dict]:
+    """Para cada mês: o que entra, o custo de vida e o saldo previsto no fim dele.
 
-    No mês atual o ponto de partida é o saldo de hoje; nos seguintes, o saldo previsto do mês anterior.
+    O saldo previsto soma as entradas esperadas e subtrai só o custo de vida que ainda falta gastar. As contas do mês
+    (fixas, variáveis, faturas) aparecem na lista como lembrete, mas não entram na conta: o que elas pagam já está
+    no custo de vida. No mês atual o ponto de partida é o saldo de hoje; nos seguintes, o saldo previsto do mês anterior.
     """
+    living, outside, skip = living or set(), outside or set(), skip or set()
     first = pl.first_of(today)
+    forecast = living_cost_forecast(txs, today, living)
     carry = balance_cents
     flows = []
     for offset in range(count):
@@ -267,15 +334,21 @@ def build_flows(today: date, balance_cents: int, views: list[dict], txs: list[di
         # Uma fatura que ainda não tem nada lançado (R$ 0,00) não é movimento: some da lista até ter valor.
         own = [v for v in own if v["expected_cents"] > 0 or v["status"] != "pending"]
         bills = [_bill_row(v) for v in own] + [_bill_row(v, carried=True) for v in carried]
-        income_rows, expected = month_incomes(month, today, incomes, txs, category_names)
-        remaining = sum(v["remaining_cents"] for v in own + carried if v["status"] in ("overdue", "pending"))
+        income_rows, expected_income = month_incomes(month, today, incomes, txs, category_names)
+        bills_open = sum(v["remaining_cents"] for v in own + carried if v["status"] in ("overdue", "pending"))
         paid = sum(row["cents"] for row in bills if row["status"] == "paid")
+        spent = spend_rows(txs, month, category_names, living, outside, skip) if month <= first else []
         start = balance_cents if current else carry
-        end = start + expected - remaining
-        rows = sorted(bills + income_rows, key=lambda row: (row["date"], row["name"]))
+        living_actual = forecast["actual_cents"] if current else 0
+        living_expected = forecast["expected_cents"] if current else forecast["baseline_cents"]
+        living_remaining = forecast["remaining_cents"] if current else forecast["baseline_cents"]
+        end = start + expected_income - living_remaining
+        rows = sorted(bills + income_rows + spent, key=lambda row: (row["date"], row["name"]))
         flows.append({
             "month": key, "current": current, "start_cents": start, "start_is_today": start == balance_cents,
-            "income_cents": expected, "paid_cents": paid if current else 0, "remaining_cents": remaining,
+            "income_cents": expected_income, "paid_cents": paid if current else 0, "remaining_cents": bills_open,
+            "living_actual_cents": living_actual, "living_expected_cents": living_expected,
+            "living_remaining_cents": living_remaining, "living_baseline_cents": forecast["baseline_cents"],
             "end_cents": end, "end_date": (pl.add_months(month, 1) - timedelta(days=1)).isoformat(), "items": rows,
         })
         carry = end

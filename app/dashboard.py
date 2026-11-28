@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Optional
 from uuid import UUID
 
@@ -71,8 +71,10 @@ def dashboard(days: int = Query(5, ge=1, le=30), user_id: str = Depends(_user_id
     incomes = _incomes(user_id)
 
     cycle = fl.payment_cycle(views, today, days)
-    last_due = pl.to_date(cycle["last_due"]) if cycle["last_due"] else None
-    expected_in = fl.expected_until(today, last_due, incomes, ctx["txs"], names) if last_due else 0
+    # A previsão olha o fim do mês: entradas que ainda chegam e o custo de vida que ainda falta gastar.
+    month_end = pl.add_months(pl.first_of(today), 1) - timedelta(days=1)
+    living = fl.living_cost_forecast(ctx["txs"], today, fl.living_cost_ids(categories))
+    expected_in = fl.expected_until(today, month_end, incomes, ctx["txs"], names)
     month = pl.month_key(today)
     paid = [v for v in views if v["month"] == month and v["status"] in ("paid", "skipped")]
     paid.sort(key=lambda v: (v["status"] == "skipped", -(v["paid_cents"] or v["expected_cents"])))
@@ -90,8 +92,13 @@ def dashboard(days: int = Query(5, ge=1, le=30), user_id: str = Depends(_user_id
         "open": cycle["items"],
         "paid": {"month": month, "items": paid,
                  "total_cents": sum((v["paid_cents"] or v["expected_cents"]) for v in paid if v["status"] == "paid")},
-        "forecast": {"date": cycle["last_due"], "incomes_cents": expected_in,
-                     "cents": balance + expected_in - cycle["total_cents"]},
+        "forecast": {"date": month_end.isoformat(), "incomes_cents": expected_in,
+                     "cents": balance + expected_in - living["remaining_cents"]},
+        "living_cost": living,
+        "investments": [{"id": str(a["id"]), "name": a.get("name") or "Investimento",
+                         "institution_name": a.get("institution_name") or "", "subtype": a.get("subtype"),
+                         "balance_cents": int(a.get("balance_cents") or 0)}
+                        for a in accounts if str(a.get("type", "")).upper() == "INVESTMENT"],
         "due_soon": fl.due_soon(views, days),
         "cards": cards, "cards_used_cents": used, "cards_limit_cents": limit,
         "spend": fl.spend_compare(ctx["txs"], today, skip, fl.daily_skip_categories(categories, ctx["bills"])),
@@ -104,7 +111,12 @@ def cash_flow(user_id: str = Depends(_user_id)):
     ctx = refresh(user_id)
     accounts = _rows("financial_accounts", user_id)
     balance = sum(int(a.get("balance_cents") or 0) for a in accounts if str(a.get("type", "")).upper() == "BANK")
-    months = fl.build_flows(ctx["today"], balance, _views(ctx), ctx["txs"], _incomes(user_id), _category_names(user_id))
+    categories = _rows("categories", user_id)
+    names = {str(row["id"]): row.get("name") or "" for row in categories}
+    months = fl.build_flows(
+        ctx["today"], balance, _views(ctx), ctx["txs"], _incomes(user_id), names,
+        living=fl.living_cost_ids(categories), outside=fl.outside_spending_ids(categories),
+        skip=fl.bill_payment_ids(ctx["occurrences"], ctx["bills"], ctx["txs"]))
     return {"today": ctx["today"].isoformat(), "balance_cents": balance, "months": months}
 
 
@@ -226,3 +238,28 @@ def delete_rule(rule_id: UUID, user_id: str = Depends(_user_id)):
         raise HTTPException(status_code=404, detail="Regra não encontrada.")
     supabase_client.table("category_rules").delete().eq("id", str(rule_id)).eq("user_id", user_id).execute()
     return {"deleted": str(rule_id)}
+
+
+# --------------------------------------------------------------------------- custo de vida por categoria
+
+class LivingCostInput(BaseModel):
+    living_cost: bool
+
+
+@router.put("/categories/{category_id}/living-cost")
+def set_living_cost(category_id: UUID, data: LivingCostInput, user_id: str = Depends(_user_id)):
+    """Liga ou desliga "custo de vida" numa categoria; numa principal, as subcategorias acompanham."""
+    categories = _rows("categories", user_id)
+    target = next((row for row in categories if str(row["id"]) == str(category_id)), None)
+    if not target:
+        raise HTTPException(status_code=404, detail="Categoria não encontrada.")
+    if target.get("type") != "expense":
+        raise HTTPException(status_code=422, detail="Só categorias de despesa entram no custo de vida.")
+    name = target.get("name") or ""
+    ids = [str(target["id"])]
+    if pl.SEPARATOR not in name:
+        ids += [str(row["id"]) for row in categories
+                if row.get("type") == "expense" and (row.get("name") or "").startswith(name + pl.SEPARATOR)]
+    (supabase_client.table("categories").update({"living_cost": data.living_cost, "updated_at": _now()})
+     .eq("user_id", user_id).in_("id", ids).execute())
+    return sorted(_rows("categories", user_id), key=lambda row: row.get("name") or "")

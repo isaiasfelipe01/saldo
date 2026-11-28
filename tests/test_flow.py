@@ -183,35 +183,86 @@ def test_unmatched_money_in_shows_up_as_a_received_entry_named_by_its_category()
     assert expected == 0
 
 
+# --------------------------------------------------------------------------- custo de vida
+
+def test_living_cost_expects_the_biggest_of_what_was_spent_and_the_three_month_average():
+    ids = {"mercado", "aluguel"}
+    txs = [tx("a1", "Mercado", 100000, "2026-08-10", category_id="mercado"),
+           tx("s1", "Mercado", 200000, "2026-09-10", category_id="mercado"),
+           tx("o1", "Aluguel", 300000, "2026-10-05", category_id="aluguel"),
+           tx("o2", "Cinema", 99999, "2026-10-05", category_id="lazer"),          # fora do custo de vida
+           tx("n1", "Mercado", 150000, "2026-11-03", category_id="mercado")]
+    forecast = fl.living_cost_forecast(txs, TODAY, ids)
+
+    assert forecast["baseline_cents"] == 200000          # (100000 + 200000 + 300000) / 3
+    assert forecast["actual_cents"] == 150000
+    assert forecast["expected_cents"] == 200000 and forecast["remaining_cents"] == 50000
+    assert forecast["months_used"] == 3
+
+    over = fl.living_cost_forecast(txs + [tx("n2", "Mercado", 90000, "2026-11-20", category_id="mercado")], TODAY, ids)
+    assert over["expected_cents"] == 240000 and over["remaining_cents"] == 0   # já passou da média: nada a prever
+
+
+def test_living_cost_average_ignores_months_without_any_transaction_and_refunds_reduce_it():
+    ids = {"mercado"}
+    txs = [tx("o1", "Mercado", 90000, "2026-10-05", category_id="mercado"),
+           tx("o2", "Estorno", 10000, "2026-10-06", nature="credit_card_refund", type="income", category_id="mercado")]
+    forecast = fl.living_cost_forecast(txs, TODAY, ids)
+
+    assert forecast["baseline_cents"] == 80000 and forecast["months_used"] == 1
+
+
+def test_categories_flagged_as_living_cost_and_outside_spending():
+    categories = [{"id": "m", "name": "Moradia", "type": "expense", "living_cost": True},
+                  {"id": "l", "name": "Lazer", "type": "expense", "living_cost": False},
+                  {"id": "s", "name": "Salário", "type": "income", "living_cost": True},
+                  {"id": "i", "name": "Investimentos", "type": "expense", "living_cost": False},
+                  {"id": "p", "name": "Pagamento Cartão", "type": "expense"}]
+
+    assert fl.living_cost_ids(categories) == {"m"}
+    assert fl.outside_spending_ids(categories) == {"i", "p"}
+
+
 # --------------------------------------------------------------------------- saldo previsto
 
-def test_flows_chain_the_balance_from_one_month_to_the_next():
+def test_flows_forecast_with_living_cost_and_keep_bills_as_reminders():
     views = [view("a", "Luz", "2026-11-10", 8000, "paid"), view("o", "Escola", "2026-10-25", 30000, "overdue"),
              view("n", "Claro", "2026-11-29", 7000), view("d", "Aluguel", "2026-12-05", 100000),
-             view("z", "Cartão", "2026-12-10", 0, kind="card"), view("j", "Aluguel", "2027-01-05", 100000)]
+             view("z", "Cartão", "2026-12-10", 0, kind="card")]
     incomes = [income("s", "Salário", 500000, 5, month="2026-12-01")]
-    flows = fl.build_flows(TODAY, 20000, views, [], incomes, {})
-    nov, dec, jan = flows
+    living = {"mercado"}
+    txs = [tx("a1", "Mercado", 60000, "2026-10-10", category_id="mercado"),
+           tx("n1", "Mercado", 20000, "2026-11-03", category_id="mercado"),
+           tx("n2", "Cinema", 5000, "2026-11-04", category_id="lazer"),
+           tx("n3", "Pagamento fatura", 90000, "2026-11-05", nature="card_bill_payment"),
+           tx("n4", "Pix da luz", 8000, "2026-11-10", category_id="mercado"),
+           tx("n5", "Aplicação", 40000, "2026-11-06", category_id="invest")]
+    nov, dec, jan = fl.build_flows(TODAY, 20000, views, txs, incomes, {"mercado": "Mercado"}, living=living,
+                                   outside={"invest"}, skip={"n4"})
 
-    assert (nov["month"], nov["current"], nov["start_cents"], nov["start_is_today"]) == ("2026-11", True, 20000, True)
-    assert nov["paid_cents"] == 8000 and nov["remaining_cents"] == 37000  # a atrasada de outubro entra no mês atual
-    assert nov["end_cents"] == 20000 - 37000 and nov["end_date"] == "2026-11-30"
-    assert [row["name"] for row in nov["items"]] == ["Escola", "Luz", "Claro"]
-    assert nov["items"][0]["carried"] is True
+    # custo de vida: gastou 28.000 (20.000 + 8.000 do Pix da luz); média de 3 meses = só outubro (60.000)
+    assert nov["living_actual_cents"] == 28000 and nov["living_expected_cents"] == 60000
+    assert nov["living_remaining_cents"] == 32000
+    assert nov["end_cents"] == 20000 - 32000          # as contas em aberto NÃO são subtraídas
+    assert nov["remaining_cents"] == 37000 and nov["paid_cents"] == 8000   # só informativo
+    kinds = {row["id"]: row for row in nov["items"]}
+    assert kinds["n1"]["type"] == "gasto" and kinds["n1"]["living"] is True and kinds["n1"]["category"] == "Mercado"
+    assert kinds["n2"]["living"] is False and kinds["n2"]["category"] is None
+    assert "n3" not in kinds and "n5" not in kinds and "n4" not in kinds    # fatura, aplicação e pagamento de conta
+    assert [r["name"] for r in nov["items"] if r["type"] != "gasto"] == ["Escola", "Luz", "Claro"]
 
     assert dec["start_cents"] == nov["end_cents"] and dec["start_is_today"] is False
-    assert dec["income_cents"] == 500000 and dec["remaining_cents"] == 100000
-    assert dec["end_cents"] == nov["end_cents"] + 500000 - 100000
-    assert [row["name"] for row in dec["items"]] == ["Aluguel", "Salário"]  # fatura zerada não aparece
+    assert dec["income_cents"] == 500000 and dec["living_remaining_cents"] == 60000
+    assert dec["end_cents"] == nov["end_cents"] + 500000 - 60000
+    assert [r["name"] for r in dec["items"]] == ["Aluguel", "Salário"]      # sem gastos nem fatura zerada
+    assert jan["start_cents"] == dec["end_cents"]
 
-    assert jan["start_cents"] == dec["end_cents"] and jan["income_cents"] == 500000
 
-
-def test_next_month_starts_from_todays_balance_when_nothing_is_left_this_month():
+def test_next_month_starts_from_todays_balance_when_nothing_else_is_expected():
     flows = fl.build_flows(TODAY, 533, [view("d", "Aluguel", "2026-12-05", 100000)], [], [], {})
 
-    assert flows[1]["start_cents"] == 533 and flows[1]["start_is_today"] is True
-    assert flows[1]["end_cents"] == 533 - 100000
+    assert flows[0]["end_cents"] == 533 and flows[1]["start_cents"] == 533 and flows[1]["start_is_today"] is True
+    assert flows[1]["end_cents"] == 533          # sem histórico de custo de vida nem entradas, nada a subtrair
 
 
 # --------------------------------------------------------------------------- regras
