@@ -258,6 +258,22 @@ def test_flows_forecast_with_living_cost_and_keep_bills_as_reminders():
     assert jan["start_cents"] == dec["end_cents"]
 
 
+def test_installments_of_one_card_purchase_become_a_single_spending_row():
+    bought = date(2026, 11, 11)
+    parcels = [tx(f"p{n}", "CP PARC SHOPPING INTER", cents, "2026-11-11", nature="credit_card_purchase", card_id="c1",
+                  category_id="outros", inst_number=n, inst_total=4, purchase_date=bought)
+               for n, cents in ((1, 11242), (2, 11242), (3, 11242), (4, 11241))]
+    other = tx("x", "CP PARC SHOPPING INTER", 5000, "2026-11-20", nature="credit_card_purchase", card_id="c1",
+               inst_number=1, inst_total=10, purchase_date=date(2026, 11, 20))
+    rows = fl.spend_rows(parcels + [other], date(2026, 11, 1), {"outros": "Outros"}, set(), set(), set())
+    by_id = {row["id"]: row for row in rows}
+
+    assert len(rows) == 2
+    assert by_id["p1"]["cents"] == 44967
+    assert by_id["p1"]["installments"] == {"total": 4, "numbers": [1, 2, 3, 4], "each_cents": 11242}
+    assert by_id["x"]["installments"] == {"total": 10, "numbers": [1], "each_cents": 5000}   # uma parcela de várias
+
+
 def test_next_month_starts_from_todays_balance_when_nothing_else_is_expected():
     flows = fl.build_flows(TODAY, 533, [view("d", "Aluguel", "2026-12-05", 100000)], [], [], {})
 

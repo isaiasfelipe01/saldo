@@ -280,11 +280,13 @@ def living_cost_forecast(txs: list[dict], today: date, ids: set[str]) -> dict:
 
 def spend_rows(txs: list[dict], month: date, category_names: dict[str, str], living: set[str], outside: set[str],
                skip: set[str]) -> list[dict]:
-    """Gastos do mês, um por lançamento, para a lista do Fluxo.
+    """Gastos do mês, um por compra, para a lista do Fluxo.
 
     Ficam de fora os pagamentos de conta (já aparecem como conta), as categorias que não são consumo e os estornos.
+    As parcelas de uma mesma compra no cartão que o banco informa juntas (mesma data) viram uma linha só.
     """
-    rows = []
+    rows: list[dict] = []
+    grouped: dict[tuple, dict] = {}
     for tx in txs:
         if not tx["date"] or pl.first_of(tx["date"]) != month or tx["id"] in skip:
             continue
@@ -293,10 +295,25 @@ def spend_rows(txs: list[dict], month: date, category_names: dict[str, str], liv
         value = pl.spend_value(tx)
         if value <= 0:
             continue
+        installment = tx.get("inst_total") and tx.get("inst_number")
+        key = (tx["card_id"], pl.fold(tx["description"]), tx["date"], tx["inst_total"], tx.get("purchase_date")) if installment else None
+        if key and key in grouped:
+            row = grouped[key]
+            row["cents"] += value
+            row["installments"]["numbers"].append(tx["inst_number"])
+            continue
         category = category_names.get(tx["category_id"] or "")
-        rows.append({"id": tx["id"], "type": "gasto", "name": (tx["description"] or "Gasto").strip(), "date": tx["date"].isoformat(),
-                     "cents": value, "status": "spent", "living": bool(tx["category_id"] and tx["category_id"] in living),
-                     "category": category, "card": tx["nature"] in pl.CARD_NATURES})
+        row = {"id": tx["id"], "type": "gasto", "name": (tx["description"] or "Gasto").strip(), "date": tx["date"].isoformat(),
+               "cents": value, "status": "spent", "living": bool(tx["category_id"] and tx["category_id"] in living),
+               "category": category, "card": tx["nature"] in pl.CARD_NATURES}
+        if installment:
+            row["installments"] = {"total": tx["inst_total"], "numbers": [tx["inst_number"]], "each_cents": value}
+            grouped[key] = row
+        rows.append(row)
+    for row in grouped.values():
+        info = row["installments"]
+        info["numbers"].sort()
+        info["each_cents"] = int(round(row["cents"] / len(info["numbers"])))
     return rows
 
 
