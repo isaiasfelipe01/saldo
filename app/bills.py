@@ -175,7 +175,10 @@ def _detect_payments(user_id: str, bills: list[dict], cards: list[dict], occurre
     bills_by_id = {bill["id"]: bill for bill in bills}
     cards_by_id = {str(card["id"]): card for card in cards}
     used = {row["transaction_id"] for row in occurrences if row.get("transaction_id")}
-    recent = [{**row, "due_date": pl.to_date(row["due_date"])} for row in occurrences
+    carry = pl.card_carryover(occurrences, bills)
+    recent = [{**row, "due_date": pl.to_date(row["due_date"]),
+               "expected_cents": row["expected_cents"] + carry.get(str(row["id"]), {}).get("cents", 0)}
+              for row in occurrences
               if row["status"] == "pending" and pl.to_date(row["due_date"]) >= today - timedelta(days=60)]
     found = pl.match_payments(recent, bills_by_id, txs, used)
     found += pl.match_card_payments(recent, bills_by_id, cards_by_id, txs, used)
@@ -208,7 +211,8 @@ def refresh(user_id: str, force: bool = False) -> dict:
     for row in occurrences:
         row["due_date"] = pl.to_date(row["due_date"])
         row["month"] = pl.to_date(row["month"])
-    return {"today": today, "bills": bills, "cards": cards, "occurrences": occurrences, "txs": txs}
+    return {"today": today, "bills": bills, "cards": cards, "occurrences": occurrences, "txs": txs,
+            "carry": pl.card_carryover(occurrences, bills)}
 
 
 # --------------------------------------------------------------------------- visões
@@ -233,13 +237,18 @@ def _view(row: dict, ctx: dict) -> dict:
     if needs_dates and status == "overdue":
         status = "pending"  # sem as datas reais do cartão, não dá para dizer que atrasou
     paid = row.get("paid_cents") or 0
+    # Fatura de cartão ignorada em mês anterior: o que ficou sem pagar vem somado nesta fatura.
+    carry = ctx.get("carry", {}).get(str(row["id"]), {})
+    carried = carry.get("cents", 0)
+    expected = row["expected_cents"] + carried
     return {
         "id": row["id"], "bill_id": bill["id"], "name": bill["name"], "kind": bill["kind"],
         "due_date": row["due_date"].isoformat(), "month": pl.month_key(row["month"]),
-        "days_until": (row["due_date"] - ctx["today"]).days, "expected_cents": row["expected_cents"],
+        "days_until": (row["due_date"] - ctx["today"]).days, "expected_cents": expected,
+        "included_cents": carried, "included_from": carry.get("months", []),
         "paid_cents": row.get("paid_cents"), "paid_on": row.get("paid_on"), "paid_via": row.get("paid_via"),
         "status": status, "partial": status != "paid" and paid > 0,
-        "remaining_cents": 0 if status in ("paid", "skipped") else max(row["expected_cents"] - paid, 0),
+        "remaining_cents": 0 if status in ("paid", "skipped") else max(expected - paid, 0),
         "installment_number": row.get("installment_number"), "installment_count": bill.get("installment_count"),
         "category_id": bill.get("category_id"), "credit_card_id": bill.get("credit_card_id"),
         "needs_dates": needs_dates, "locked": bool(row.get("locked")), "definition": _definition(bill),
@@ -659,7 +668,8 @@ def _update_occurrence(user_id: str, occurrence_id: UUID, patch: dict) -> dict:
 @router.post("/occurrences/{occurrence_id}/pay")
 def mark_paid(occurrence_id: UUID, data: PayInput, user_id: str = Depends(_user_id)):
     row = _own_occurrence(user_id, occurrence_id)
-    paid = data.paid_cents if data.paid_cents is not None else row["expected_cents"]
+    carried = refresh(user_id)["carry"].get(str(occurrence_id), {}).get("cents", 0)
+    paid = data.paid_cents if data.paid_cents is not None else row["expected_cents"] + carried
     return _update_occurrence(user_id, occurrence_id, {
         "status": "paid", "paid_cents": paid, "paid_on": (data.paid_on or pl.today_br()).isoformat(),
         "paid_via": "manual"})
@@ -682,4 +692,5 @@ class AmountInput(BaseModel):
 
 @router.put("/occurrences/{occurrence_id}")
 def set_amount(occurrence_id: UUID, data: AmountInput, user_id: str = Depends(_user_id)):
-    return _update_occurrence(user_id, occurrence_id, {"expected_cents": data.expected_cents})
+    carried = refresh(user_id)["carry"].get(str(occurrence_id), {}).get("cents", 0)
+    return _update_occurrence(user_id, occurrence_id, {"expected_cents": max(data.expected_cents - carried, 0)})

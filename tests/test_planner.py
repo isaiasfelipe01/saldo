@@ -330,3 +330,50 @@ def test_different_purchases_on_the_same_day_stay_apart():
     a["purchase_date"] = b["purchase_date"] = date(2026, 10, 18)
 
     assert len(pl.installment_plans(CARD, [a, b], today)) == 2
+
+
+# --------------------------------------------------------------------------- fatura de cartão ignorada
+
+def _occ(id, bill_id, due, expected, status="pending"):
+    due_date = date.fromisoformat(due)
+    return {"id": id, "bill_id": bill_id, "due_date": due_date, "month": due_date.replace(day=1),
+            "expected_cents": expected, "status": status}
+
+
+CARD_BILLS = [{"id": "card", "kind": "card"}, {"id": "rent", "kind": "fixed"}]
+
+
+def test_a_skipped_card_invoice_is_carried_into_the_next_invoice_of_the_same_card():
+    rows = [_occ("nov", "card", "2026-11-16", 48969, "skipped"), _occ("dez", "card", "2026-12-16", 4559),
+            _occ("jan", "card", "2027-01-16", 4559)]
+    carried = pl.card_carryover(rows, CARD_BILLS)
+
+    assert carried == {"dez": {"cents": 48969, "months": ["2026-11"]}}
+
+
+def test_skipped_invoices_in_a_row_are_summed_and_a_paid_next_invoice_still_receives_them():
+    rows = [_occ("out", "card", "2026-10-16", 10000, "skipped"), _occ("nov", "card", "2026-11-16", 48969, "skipped"),
+            _occ("dez", "card", "2026-12-16", 4559, "paid")]
+    carried = pl.card_carryover(rows, CARD_BILLS)
+
+    assert carried == {"dez": {"cents": 58969, "months": ["2026-10", "2026-11"]}}
+
+
+def test_only_card_invoices_are_carried_and_each_card_has_its_own_balance():
+    rows = [_occ("a-nov", "rent", "2026-11-05", 100000, "skipped"), _occ("a-dez", "rent", "2026-12-05", 100000),
+            _occ("c-nov", "card", "2026-11-16", 5000, "skipped"), _occ("c-dez", "card", "2026-12-16", 800),
+            _occ("d-dez", "other", "2026-12-16", 900)]
+    bills = CARD_BILLS + [{"id": "other", "kind": "card"}]
+    carried = pl.card_carryover(rows, bills)
+
+    assert carried == {"c-dez": {"cents": 5000, "months": ["2026-11"]}}
+
+
+def test_a_skipped_invoice_with_no_later_invoice_or_no_amount_carries_nothing():
+    assert pl.card_carryover([_occ("nov", "card", "2026-11-16", 48969, "skipped")], CARD_BILLS) == {}
+    rows = [_occ("nov", "card", "2026-11-16", 0, "skipped"), _occ("dez", "card", "2026-12-16", 4559)]
+    assert pl.card_carryover(rows, CARD_BILLS) == {}
+    # dados que ainda vêm do banco como texto também valem
+    rows = [{**_occ("nov", "card", "2026-11-16", 700, "skipped"), "due_date": "2026-11-16", "month": "2026-11-01"},
+            {**_occ("dez", "card", "2026-12-16", 4559), "due_date": "2026-12-16", "month": "2026-12-01"}]
+    assert pl.card_carryover(rows, CARD_BILLS) == {"dez": {"cents": 700, "months": ["2026-11"]}}

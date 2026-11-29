@@ -29,17 +29,15 @@ def open_views(views: list[dict]) -> list[dict]:
 
 
 def payment_cycle(views: list[dict], today: date, window_days: int) -> dict:
-    """O que ainda falta pagar: atrasadas, o primeiro mês que ainda tem conta em aberto e o que vence logo.
+    """O que ainda falta pagar: atrasadas, o que está em aberto neste mês e o que vence logo (dentro da janela).
 
-    Pagas todas as contas do mês, o ciclo passa para o mês seguinte (é o que "A pagar" mostra).
+    Pagas todas as contas do mês, "A pagar" fica vazio: as do mês seguinte só entram a partir do dia 1º,
+    ou antes se alguma vencer dentro da janela.
     """
     current = pl.month_key(today)
-    pending = open_views(views)
-    upcoming = sorted({v["month"] for v in pending if v["month"] >= current})
-    cycle_month = upcoming[0] if upcoming else None
-    items = [v for v in pending
-             if v["month"] < current or v["month"] == cycle_month or v["days_until"] <= window_days]
+    items = [v for v in open_views(views) if v["month"] <= current or v["days_until"] <= window_days]
     items.sort(key=lambda v: (v["due_date"], v["name"]))
+    cycle_month = next((m for m in sorted({v["month"] for v in items}) if m >= current), None)
     return {
         "month": cycle_month, "items": items, "count": len(items),
         "total_cents": sum(v["remaining_cents"] for v in items),
@@ -334,6 +332,7 @@ def _bill_row(view: dict, carried: bool = False) -> dict:
     return {"id": view["id"], "type": BILL_TYPE.get(view["kind"], "fixo"), "kind": view["kind"], "name": view["name"],
             "date": view["due_date"], "cents": (view["paid_cents"] or view["expected_cents"]) if paid else view["expected_cents"],
             "status": view["status"], "paid_on": view.get("paid_on"), "carried": carried,
+            "included_cents": view.get("included_cents", 0), "included_from": view.get("included_from", []),
             "installment_number": view.get("installment_number"), "installment_count": view.get("installment_count")}
 
 

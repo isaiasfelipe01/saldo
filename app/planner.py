@@ -179,6 +179,31 @@ def status_of(occurrence: dict, today: date) -> str:
     return "overdue" if occurrence["due_date"] < today else "pending"
 
 
+def card_carryover(occurrences: list[dict], bills: list[dict]) -> dict[str, dict]:
+    """Fatura de cartão ignorada continua devida: o valor entra na fatura seguinte do mesmo cartão.
+
+    Devolve {id da fatura que recebe: {"cents": total que veio, "months": meses de origem}}. Só vale para
+    faturas de cartão; uma conta fixa ignorada no mês simplesmente não vai ser paga.
+    """
+    card_bills = {str(bill["id"]) for bill in bills if bill.get("kind") == "card"}
+    by_bill: dict[str, list[dict]] = {}
+    for row in occurrences:
+        if str(row["bill_id"]) in card_bills:
+            by_bill.setdefault(str(row["bill_id"]), []).append(row)
+    carried: dict[str, dict] = {}
+    for rows in by_bill.values():
+        cents, months = 0, []
+        for row in sorted(rows, key=lambda r: to_date(r["due_date"]) or date.min):
+            if row.get("status") == "skipped":
+                if int(row.get("expected_cents") or 0) > 0:
+                    cents += int(row["expected_cents"])
+                    months.append(month_key(to_date(row["month"]) or to_date(row["due_date"])))
+            elif cents:
+                carried[str(row["id"])] = {"cents": cents, "months": months}
+                cents, months = 0, []
+    return carried
+
+
 def amount_fits(bill: dict, expected: int, amount: int) -> bool:
     if expected <= 0:
         return True

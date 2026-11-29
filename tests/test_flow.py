@@ -33,10 +33,21 @@ def income(id, name, amount, day, recurrence="monthly", month="2026-11-01", **ex
 
 # --------------------------------------------------------------------------- ciclo a pagar
 
-def test_cycle_moves_to_next_month_when_the_current_one_is_paid():
+def test_cycle_is_empty_when_the_current_month_is_paid_and_the_next_one_is_far():
     views = [view("a", "Luz", "2026-11-10", 8000, "paid"), view("b", "Aluguel", "2026-12-05", 100000),
              view("c", "Claro", "2026-12-10", 7999, kind="variable"), view("d", "Gás", "2027-01-05", 5000)]
     cycle = fl.payment_cycle(views, TODAY, window_days=5)
+
+    assert cycle["items"] == [] and cycle["count"] == 0 and cycle["total_cents"] == 0
+    assert cycle["month"] is None and cycle["first_due"] is None
+
+
+def test_cycle_becomes_the_next_month_on_the_first_day():
+    views = [view("a", "Luz", "2026-11-10", 8000, "paid"), view("b", "Aluguel", "2026-12-05", 100000),
+             view("c", "Claro", "2026-12-10", 7999, kind="variable")]
+    for item in views:
+        item["days_until"] = (date.fromisoformat(item["due_date"]) - date(2026, 12, 1)).days
+    cycle = fl.payment_cycle(views, date(2026, 12, 1), window_days=5)
 
     assert cycle["month"] == "2026-12"
     assert [v["id"] for v in cycle["items"]] == ["b", "c"]
