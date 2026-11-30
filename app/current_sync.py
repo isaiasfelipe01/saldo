@@ -289,9 +289,12 @@ def _import_item(client: PluggyClient, user_id: str, connection: dict,
             "transactions_unchanged": unchanged}
 
 
-def sync_all(user_id: str, client: PluggyClient) -> dict:
+def sync_all(user_id: str, client: PluggyClient, only_item_id: str | None = None) -> dict:
+    """Importa as conexões do usuário; com `only_item_id`, só aquela (um banco recém-conectado)."""
     connections = (supabase_client.table("pluggy_connections").select("*")
                    .eq("user_id", user_id).execute().data or [])
+    if only_item_id:
+        connections = [row for row in connections if str(row["item_id"]) == only_item_id]
     votes = defaultdict(Counter)
     offset = 0
     while True:

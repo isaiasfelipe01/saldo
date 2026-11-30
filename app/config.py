@@ -7,6 +7,8 @@ class Settings(BaseSettings):
     supabase_service_role_key: str = ""
     app_user_id: str = ""
     app_api_token: str = ""
+    jwt_secret: str = ""
+    public_url: str = ""
     api_env: str = "production"
     pluggy_sandbox: bool = False
     host: str = "0.0.0.0"

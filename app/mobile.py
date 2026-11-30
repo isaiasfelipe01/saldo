@@ -6,23 +6,15 @@ import secrets
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 
+from app.auth import current_user_id
 from app.database import supabase_client
 from app.config import settings
 
 router = APIRouter(prefix="/mobile", tags=["mobile"])
 
 
-def _user_id(x_user_id: str = Header(...), x_app_token: str = Header(...)) -> str:
-    if not settings.app_api_token or not secrets.compare_digest(x_app_token, settings.app_api_token):
-        raise HTTPException(status_code=403, detail="Acesso ao aplicativo não autorizado.")
-    try:
-        user_id = str(UUID(x_user_id))
-    except ValueError as error:
-        raise HTTPException(status_code=400, detail="X-User-ID inválido.") from error
-    allowed = settings.app_user_id or "00000000-0000-0000-0000-000000000001"
-    if user_id != allowed:
-        raise HTTPException(status_code=403, detail="Usuário não autorizado.")
-    return user_id
+# O dono de cada requisição vem do token de acesso (login em /auth). Todas as rotas usam esta dependência.
+_user_id = current_user_id
 
 
 def _rows(table: str, user_id: str) -> list[dict]:

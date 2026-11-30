@@ -7,9 +7,11 @@ from uuid import UUID
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from app.auth import router as auth_router
 from app.bills import invalidate, router as bills_router
 from app.cards import enrich
 from app.config import settings
+from app.connect import check_item_owner, registered_owner, router as connect_router
 from app.current_sync import sync_all
 from app.dashboard import router as dashboard_router
 from app.database import supabase_client
@@ -17,6 +19,8 @@ from app.mobile import _rows, _user_id, overview, router as mobile_router
 from app.pluggy import PluggyClient, PluggyError
 
 app = FastAPI(title="MeuFinanças API", version="2.0.0")
+app.include_router(auth_router)
+app.include_router(connect_router)
 app.include_router(mobile_router)
 app.include_router(bills_router)
 app.include_router(dashboard_router)
@@ -30,8 +34,8 @@ def _client() -> PluggyClient:
 
 @app.get("/health")
 def health():
-    if not settings.supabase_service_role_key or not settings.app_api_token:
-        raise HTTPException(status_code=503, detail="Configure SUPABASE_SERVICE_ROLE_KEY e APP_API_TOKEN no servidor.")
+    if not settings.supabase_service_role_key:
+        raise HTTPException(status_code=503, detail="Configure SUPABASE_SERVICE_ROLE_KEY no servidor.")
     return {"status": "ok", "schema": "current"}
 
 
@@ -264,9 +268,9 @@ class ItemInput(BaseModel):
 def register_item(data: ItemInput, user_id: str = Depends(_user_id)):
     try:
         client = _client()
-        item = client.get_item(str(data.item_id))
-        if item.get("clientUserId") and item["clientUserId"] != user_id:
-            raise HTTPException(status_code=403, detail="Instituição de outro usuário.")
+        item_id = str(data.item_id)
+        item = client.get_item(item_id)
+        check_item_owner(item, user_id, registered_owner(item_id))   # só quem conectou registra
         connector = item.get("connector") or {}
         connection_payload = {
             "user_id": user_id, "item_id": str(data.item_id),
@@ -283,7 +287,9 @@ def register_item(data: ItemInput, user_id: str = Depends(_user_id)):
              .eq("id", existing[0]["id"]).eq("user_id", user_id).execute())
         else:
             supabase_client.table("pluggy_connections").insert(connection_payload).execute()
-        return sync_all(user_id, client)
+        result = sync_all(user_id, client, only_item_id=item_id)
+        invalidate(user_id)
+        return result
     except PluggyError as error:
         raise HTTPException(status_code=error.status_code, detail=str(error)) from error
 
