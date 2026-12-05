@@ -127,3 +127,11 @@ def test_the_callback_page_hands_the_user_back_to_the_app():
     page = TestClient(app).get("/pluggy/callback")
 
     assert page.status_code == 200 and "saldo://pluggy/callback" in page.text
+
+
+def test_an_item_made_in_the_persons_own_dashboard_is_accepted_but_never_someone_elses():
+    someone = str(uuid.uuid4())
+    connect.check_item_owner({}, someone, None, own_account=True)
+    for item, registered in (({"clientUserId": str(uuid.uuid4())}, None), ({}, str(uuid.uuid4()))):
+        with pytest.raises(HTTPException):
+            connect.check_item_owner(item, someone, registered, own_account=True)

@@ -7,7 +7,7 @@ from uuid import UUID
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from app.auth import router as auth_router
+from app.auth import LEGACY_USER_ID, router as auth_router
 from app.bills import invalidate, router as bills_router
 from app.cards import enrich
 from app.config import settings
@@ -266,7 +266,8 @@ def register_item(data: ItemInput, user_id: str = Depends(_user_id)):
         client = client_for(user_id)
         item_id = str(data.item_id)
         item = client.get_item(item_id)
-        check_item_owner(item, user_id, registered_owner(item_id))   # só quem conectou registra
+        # `client_for` só deixa quem não é o dono chegar aqui com as próprias chaves.
+        check_item_owner(item, user_id, registered_owner(item_id), own_account=user_id != LEGACY_USER_ID)
         connector = item.get("connector") or {}
         connection_payload = {
             "user_id": user_id, "item_id": str(data.item_id),

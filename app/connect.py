@@ -56,15 +56,19 @@ def connect_payload(user_id: str, base: str, item_id: Optional[str] = None) -> d
     return payload
 
 
-def check_item_owner(item: dict, user_id: str, registered_to: Optional[str]) -> None:
-    """Só quem criou a conexão a registra. Itens antigos (sem clientUserId) são só do primeiro dono dos dados."""
+def check_item_owner(item: dict, user_id: str, registered_to: Optional[str], own_account: bool = False) -> None:
+    """Só quem criou a conexão a registra.
+
+    Itens sem clientUserId (criados no painel da Pluggy) valem para o dono dos primeiros dados, ou para quem usa a
+    própria conta Pluggy: só as chaves dessa conta conseguem ler o item (`own_account`).
+    """
     if registered_to and registered_to != user_id:
         raise HTTPException(status_code=409, detail="Esta instituição já está conectada a outra conta.")
     created_by = item.get("clientUserId")
     if created_by:
         if created_by != user_id:
             raise HTTPException(status_code=403, detail="Esta conexão foi criada por outro usuário.")
-    elif user_id != LEGACY_USER_ID:
+    elif user_id != LEGACY_USER_ID and not own_account:
         raise HTTPException(status_code=403, detail="Esta conexão não foi criada por este usuário.")
 
 
