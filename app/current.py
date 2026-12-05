@@ -255,6 +255,16 @@ def connections(user_id: str = Depends(_user_id)):
     return _rows("pluggy_connections", user_id)
 
 
+@app.delete("/pluggy/connections/{item_id}", status_code=204)
+def remove_connection(item_id: UUID, user_id: str = Depends(_user_id)):
+    """Tira o banco do app. O banco de dados apaga em cascata o que veio dele; na Pluggy a conexão continua."""
+    removed = (supabase_client.table("pluggy_connections").delete()
+               .eq("user_id", user_id).eq("item_id", str(item_id)).execute().data or [])
+    if not removed:
+        raise HTTPException(status_code=404, detail="Conexão financeira não encontrada.")
+    invalidate(user_id)
+
+
 class ItemInput(BaseModel):
     item_id: UUID
     institution_name: Optional[str] = None
