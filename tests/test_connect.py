@@ -72,7 +72,7 @@ class FakePluggy:
 @pytest.fixture
 def client(monkeypatch):
     fake = FakePluggy()
-    monkeypatch.setattr(connect, "_client", lambda: fake)
+    monkeypatch.setattr(connect, "client_for", lambda user_id: fake)
     monkeypatch.setattr(connect, "registered_owner", lambda item_id: USER if item_id == ITEM else None)
     app.dependency_overrides[auth.current_user_id] = lambda: USER
     yield TestClient(app), fake

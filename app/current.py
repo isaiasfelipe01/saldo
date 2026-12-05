@@ -16,20 +16,16 @@ from app.current_sync import sync_all
 from app.dashboard import router as dashboard_router
 from app.database import supabase_client
 from app.mobile import _rows, _user_id, overview, router as mobile_router
-from app.pluggy import PluggyClient, PluggyError
+from app.pluggy import PluggyError
+from app.pluggy_accounts import client_for, router as pluggy_account_router
 
 app = FastAPI(title="MeuFinanças API", version="2.0.0")
 app.include_router(auth_router)
 app.include_router(connect_router)
+app.include_router(pluggy_account_router)
 app.include_router(mobile_router)
 app.include_router(bills_router)
 app.include_router(dashboard_router)
-
-
-def _client() -> PluggyClient:
-    if not settings.pluggy_client_id or not settings.pluggy_client_secret:
-        raise HTTPException(status_code=503, detail="Pluggy não configurada no servidor.")
-    return PluggyClient(settings.pluggy_client_id, settings.pluggy_client_secret)
 
 
 @app.get("/health")
@@ -267,7 +263,7 @@ class ItemInput(BaseModel):
 @app.post("/pluggy/items")
 def register_item(data: ItemInput, user_id: str = Depends(_user_id)):
     try:
-        client = _client()
+        client = client_for(user_id)
         item_id = str(data.item_id)
         item = client.get_item(item_id)
         check_item_owner(item, user_id, registered_owner(item_id))   # só quem conectou registra
@@ -298,7 +294,9 @@ def register_item(data: ItemInput, user_id: str = Depends(_user_id)):
 @app.post("/mobile/sync")
 def sync(user_id: str = Depends(_user_id)):
     try:
-        result = sync_all(user_id, _client())
+        # Quem ainda não conectou nenhum banco não precisa de chaves: não há nada para buscar.
+        client = client_for(user_id) if _rows("pluggy_connections", user_id) else None
+        result = sync_all(user_id, client)
         invalidate(user_id)
         return result
     except PluggyError as error:

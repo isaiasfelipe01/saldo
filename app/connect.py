@@ -17,7 +17,8 @@ from app.auth import LEGACY_USER_ID
 from app.config import settings
 from app.database import supabase_client
 from app.mobile import _user_id
-from app.pluggy import PluggyClient, PluggyError
+from app.pluggy import PluggyError
+from app.pluggy_accounts import client_for
 
 # Versão fixada do widget da Pluggy (a "latest" poderia mudar sem aviso).
 CONNECT_SDK = "https://cdn.pluggy.ai/pluggy-connect/v2.8.2/pluggy-connect.js"
@@ -72,19 +73,13 @@ def registered_owner(item_id: str) -> Optional[str]:
     return str(rows[0]["user_id"]) if rows else None
 
 
-def _client() -> PluggyClient:
-    if not settings.pluggy_client_id or not settings.pluggy_client_secret:
-        raise HTTPException(status_code=503, detail="Pluggy não configurada no servidor.")
-    return PluggyClient(settings.pluggy_client_id, settings.pluggy_client_secret)
-
-
 @router.post("/pluggy/connect-token")
 def create_connect_token(request: Request, data: Optional[ConnectTokenInput] = None, user_id: str = Depends(_user_id)):
     item_id = str(data.item_id) if data and data.item_id else None
     if item_id and registered_owner(item_id) != user_id:
         raise HTTPException(status_code=404, detail="Conexão financeira não encontrada.")
     try:
-        token = _client()._request("POST", "/connect_token", json=connect_payload(user_id, public_base(request), item_id))
+        token = client_for(user_id)._request("POST", "/connect_token", json=connect_payload(user_id, public_base(request), item_id))
     except PluggyError as error:
         raise HTTPException(status_code=error.status_code if 400 <= error.status_code < 600 else 502, detail=str(error)) from error
     return {"access_token": token["accessToken"], "include_sandbox": settings.pluggy_include_sandbox,
