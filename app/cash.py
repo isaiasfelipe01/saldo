@@ -1,15 +1,14 @@
-"""Projeção de caixa: do saldo de hoje, o que entra e o que sai dia a dia (`/v2/cash`, `/v2/income`)."""
+"""Projeção de caixa: do saldo de hoje, o que entra e o que sai dia a dia (`/v2/cash`)."""
 
 from __future__ import annotations
 
 from datetime import date, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, Query
 
+from app import flow as fl
 from app import planner as pl
 from app.bills import _card_view, _select, refresh
-from app.database import supabase_client
 from app.mobile import _rows, _user_id
 
 router = APIRouter(prefix="/v2", tags=["caixa"])
@@ -17,19 +16,8 @@ router = APIRouter(prefix="/v2", tags=["caixa"])
 
 # --------------------------------------------------------------------------- cálculo
 
-def _occurrences_in(day: date, ends: date, bill_day: int) -> list[date]:
-    """Datas em que algo que cai todo mês no `bill_day` acontece entre `day` e `ends`."""
-    found, month = [], pl.first_of(day)
-    while month <= ends:
-        due = pl.clamp_day(month, bill_day)
-        if day <= due <= ends:
-            found.append(due)
-        month = pl.add_months(month, 1)
-    return found
-
-
 def cash_projection(ctx: dict, balance_cents: int, incomes: list[dict], days: int) -> dict:
-    """Saldo projetado por evento.
+    """Saldo projetado por evento. `incomes`: entradas por chegar, cada uma com `date`, `name` e `amount_cents`.
 
     Contas e parcelas saem pelo valor cadastrado; contas variáveis, pela média (marcadas "estimado").
     Fatura de cartão sai só pelo que já é certo (lançado + parcelas); o que ainda pode entrar fica à parte,
@@ -71,11 +59,9 @@ def cash_projection(ctx: dict, balance_cents: int, incomes: list[dict], days: in
                            "may_add_cents": entry["estimated_cents"]})
 
     for income in incomes:
-        if not income.get("active", True) or not income.get("day"):
-            continue
-        for when in _occurrences_in(today, ends, int(income["day"])):
-            events.append({"date": when, "label": income["name"], "kind": "income",
-                           "amount_cents": int(income["amount_cents"]), "certain": True, "note": "entrada",
+        if today <= income["date"] <= ends:
+            events.append({"date": income["date"], "label": income["name"], "kind": "income",
+                           "amount_cents": int(income["amount_cents"]), "certain": True, "note": "entrada prevista",
                            "may_add_cents": 0})
 
     # No mesmo dia a entrada vem antes das saídas; depois, o maior valor primeiro.
@@ -105,47 +91,31 @@ def cash_projection(ctx: dict, balance_cents: int, incomes: list[dict], days: in
     return result
 
 
-# --------------------------------------------------------------------------- entradas
-
-class IncomeInput(BaseModel):
-    name: str = Field("Salário", min_length=1, max_length=60)
-    amount_cents: int = Field(..., gt=0)
-    day: int = Field(..., ge=1, le=31)
-
-
-def _incomes(user_id: str) -> list[dict]:
-    return _select("income_sources", user_id)
-
+# --------------------------------------------------------------------------- rota
 
 def _balance(user_id: str) -> int:
     return sum(int(account.get("balance_cents") or 0) for account in _rows("financial_accounts", user_id)
                if str(account.get("type", "")).upper() == "BANK")
 
 
-@router.get("/income")
-def get_income(user_id: str = Depends(_user_id)):
-    return [{k: row[k] for k in ("id", "name", "amount_cents", "day", "active")} for row in _incomes(user_id)]
-
-
-@router.put("/income")
-def put_income(data: IncomeInput, user_id: str = Depends(_user_id)):
-    """Define a entrada principal (o salário): valor e dia do mês. Uma por nome."""
-    name = data.name.strip()
-    supabase_client.table("income_sources").upsert(
-        {"user_id": user_id, "name": name, "amount_cents": data.amount_cents, "day": data.day, "active": True},
-        on_conflict="user_id,name").execute()
-    return get_income(user_id)
-
-
-@router.delete("/income/{income_id}", status_code=204)
-def delete_income(income_id: str, user_id: str = Depends(_user_id)):
-    found = supabase_client.table("income_sources").select("id").eq("id", income_id).eq("user_id", user_id).execute().data
-    if not found:
-        raise HTTPException(404, "Entrada não encontrada.")
-    supabase_client.table("income_sources").delete().eq("id", income_id).eq("user_id", user_id).execute()
+def upcoming_incomes(user_id: str, ctx: dict, days: int) -> list[dict]:
+    """Entradas previstas (Ajustes) que ainda não chegaram, entre hoje e o fim da janela."""
+    incomes = _select("expected_incomes", user_id, active=("eq", True))
+    if not incomes:
+        return []
+    names = {str(row["id"]): row.get("name") or "" for row in _rows("categories", user_id)}
+    today, ends = ctx["today"], ctx["today"] + timedelta(days=days)
+    found, month = [], pl.first_of(today)
+    while month <= ends:
+        slots, matched, _ = fl._month_slots(month, today, incomes, ctx["txs"], names)
+        found += [{"date": slot["date"], "name": slot["income"]["name"], "amount_cents": slot["income"]["amount_cents"]}
+                  for index, slot in enumerate(slots) if index not in matched and today <= slot["date"] <= ends]
+        month = pl.add_months(month, 1)
+    return found
 
 
 @router.get("/cash")
 def cash(days: int = Query(30, ge=7, le=120), user_id: str = Depends(_user_id)):
-    ctx, incomes = refresh(user_id), _incomes(user_id)
+    ctx = refresh(user_id)
+    incomes = upcoming_incomes(user_id, ctx, days)
     return {**cash_projection(ctx, _balance(user_id), incomes, days), "has_income": bool(incomes)}

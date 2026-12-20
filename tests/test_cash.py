@@ -18,7 +18,7 @@ def ctx(bills, occurrences, cards=None):
 BILLS = [{"id": "a", "name": "Plano", "kind": "fixed", "active": True},
          {"id": "b", "name": "Energisa", "kind": "variable", "active": True},
          {"id": "c", "name": "Moto", "kind": "installment", "active": True, "installment_count": 10}]
-SALARY = [{"name": "Salário", "amount_cents": 320000, "day": 5, "active": True}]
+SALARY = [{"date": date(2027, 1, 5), "name": "Salário", "amount_cents": 320000}]
 
 
 def test_running_balance_follows_bills_and_salary_in_date_order():
@@ -67,8 +67,12 @@ def test_card_invoice_takes_only_the_certain_part_and_reports_what_may_still_com
     assert result["end_balance_cents"] == 100000 - 34420 and result["may_add_cents"] == 11380
 
 
-def test_salary_day_past_the_end_of_a_short_month_lands_on_the_last_day():
-    income = [{"name": "Salário", "amount_cents": 100, "day": 31, "active": True}]
-    dates = [e["date"] for e in cash.cash_projection(ctx([], []), 0, income, 90)["events"]]
+def test_upcoming_incomes_come_from_the_expected_incomes_registered_in_settings(monkeypatch):
+    registered = [{"id": "i1", "name": "Salário", "amount_cents": 320000, "recurrence": "monthly", "day": 5,
+                   "month": "2026-12-01", "ends_on": None, "active": True}]
+    monkeypatch.setattr(cash, "_select", lambda table, user, *a, **k: registered)
+    monkeypatch.setattr(cash, "_rows", lambda table, user: [])
 
-    assert dates == ["2026-12-31", "2027-01-31", "2027-02-28"]
+    found = cash.upcoming_incomes("u", ctx([], []), 30)
+
+    assert [(i["date"], i["name"], i["amount_cents"]) for i in found] == [(date(2027, 1, 5), "Salário", 320000)]
