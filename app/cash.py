@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, Query
 from app import flow as fl
 from app import planner as pl
 from app.bills import _card_view, _select, refresh
+from app.cardsbi import detect_subscriptions, dismissed_subs, month_figures
 from app.mobile import _rows, _user_id
 
 router = APIRouter(prefix="/v2", tags=["caixa"])
@@ -16,7 +17,7 @@ router = APIRouter(prefix="/v2", tags=["caixa"])
 
 # --------------------------------------------------------------------------- cálculo
 
-def cash_projection(ctx: dict, balance_cents: int, incomes: list[dict], days: int) -> dict:
+def cash_projection(ctx: dict, balance_cents: int, incomes: list[dict], days: int, dismissed=frozenset()) -> dict:
     """Saldo projetado por evento. `incomes`: entradas por chegar, cada uma com `date`, `name` e `amount_cents`.
 
     Contas e parcelas saem pelo valor cadastrado; contas variáveis, pela média (marcadas "estimado").
@@ -47,16 +48,18 @@ def cash_projection(ctx: dict, balance_cents: int, incomes: list[dict], days: in
 
     for card in ctx["cards"]:
         view = _card_view(card, ctx, months=4)
+        subs = detect_subscriptions(card, pl.card_purchases(str(card["id"]), ctx["txs"]), today, dismissed)
         for entry in view["months"]:
             if entry["status"] in ("paid", "skipped") or not entry.get("due_date"):
                 continue
             due = pl.to_date(entry["due_date"])
-            certain = entry["posted_cents"] + entry["installments_cents"]
+            figures = month_figures(entry, subs)
+            certain = figures["certain_cents"]
             if not due or certain <= 0 or due > ends or (due < today and entry["status"] is None):
                 continue
             events.append({"date": max(due, today), "label": f"Fatura {view['name']}", "kind": "card",
-                           "amount_cents": -certain, "certain": True, "note": "lançado e parcelas",
-                           "may_add_cents": entry["estimated_cents"]})
+                           "amount_cents": -certain, "certain": True, "note": "lançado, parcelas e assinaturas",
+                           "may_add_cents": figures["may_add_cents"]})
 
     for income in incomes:
         if today <= income["date"] <= ends:
@@ -118,4 +121,5 @@ def upcoming_incomes(user_id: str, ctx: dict, days: int) -> list[dict]:
 def cash(days: int = Query(30, ge=7, le=120), user_id: str = Depends(_user_id)):
     ctx = refresh(user_id)
     incomes = upcoming_incomes(user_id, ctx, days)
-    return {**cash_projection(ctx, _balance(user_id), incomes, days), "has_income": bool(incomes)}
+    return {**cash_projection(ctx, _balance(user_id), incomes, days, dismissed_subs(user_id)),
+            "has_income": bool(incomes)}
