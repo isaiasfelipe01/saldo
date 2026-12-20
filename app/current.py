@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from app.auth import LEGACY_USER_ID, router as auth_router
 from app.bills import invalidate, router as bills_router
+from app.cash import router as cash_router
 from app.cards import enrich
 from app.config import settings
 from app.connect import check_item_owner, registered_owner, router as connect_router
@@ -25,6 +26,7 @@ app.include_router(connect_router)
 app.include_router(pluggy_account_router)
 app.include_router(mobile_router)
 app.include_router(bills_router)
+app.include_router(cash_router)
 app.include_router(dashboard_router)
 
 
