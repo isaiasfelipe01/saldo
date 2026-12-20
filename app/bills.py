@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from app import planner as pl
+from app import card_bills
 from app.database import supabase_client
 from app.mobile import _rows, _user_id
 
@@ -157,8 +158,8 @@ def _sync_card_occurrences(user_id: str, bills: list[dict], cards: list[dict], o
     existing = {(row["bill_id"], row["month"][:7]): row for row in occurrences}
     changed = False
     for card in cards:
-        bill, due_day = card_bill.get(str(card["id"])), card.get("due_day")
-        if not bill or not due_day:
+        bill = card_bill.get(str(card["id"]))
+        if not bill or not (card.get("calendar") or card.get("due_day")):
             continue
         card_id = str(card["id"])
         purchases = pl.card_purchases(card_id, txs)
@@ -166,7 +167,7 @@ def _sync_card_occurrences(user_id: str, bills: list[dict], cards: list[dict], o
         for entry in pl.card_months(card, purchases, plans, today, count=4, hint=card_hint(card)):
             certain = entry["posted_cents"] + entry["installments_cents"]
             month = pl.parse_month(entry["month"])
-            due = pl.clamp_day(month, due_day)
+            due = pl.due_date_of(card, entry["month"])
             row = existing.get((bill["id"], entry["month"]))
             closed = pl.is_closed(card, entry["month"], today)
             if row is None:
@@ -220,6 +221,9 @@ def refresh(user_id: str, force: bool = False) -> dict:
     stale = force or time.time() - _refreshed.get(user_id, 0) > STALE_AFTER
     bills = _select("bills", user_id)
     cards = _rows("credit_cards", user_id)
+    calendars = card_bills.load_calendars(user_id)
+    for card in cards:
+        card["calendar"] = calendars.get(str(card["id"]), [])
     start = _horizon(today)[0].isoformat()
     txs = _transactions(user_id, today)
     occurrences = _select("bill_occurrences", user_id, month=("gte", start))
@@ -322,8 +326,8 @@ def _card_view(card: dict, ctx: dict, months: int = 13) -> dict:
             total = row["expected_cents"]
             entry.update(posted_cents=total, installments_cents=0, estimated_cents=0, total_cents=total,
                          open=False, locked=True)
-        entry["due_date"] = (pl.clamp_day(pl.parse_month(entry["month"]), card["due_day"]).isoformat()
-                             if card.get("due_day") else None)
+        due = pl.due_date_of(card, entry["month"])
+        entry["due_date"] = due.isoformat() if due else None
     first_month = pl.month_key(pl.add_months(pl.first_of(today), -1))
     # Fatura em destaque: a próxima que ainda não foi paga. Meses passados sem registro já ficaram para trás.
     open_entries = [e for e in entries if e["month"] >= first_month and e["status"] not in ("paid", "skipped")

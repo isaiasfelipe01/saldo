@@ -295,14 +295,64 @@ def match_card_payments(occurrences: list[dict], bills: dict[str, dict], cards: 
 
 # --------------------------------------------------------------------------- cartões
 
+def _known(card: dict) -> list[dict]:
+    """Faturas que o banco informou (vencimento e fechamento reais), da mais antiga à mais nova."""
+    return sorted(card.get("calendar") or [], key=lambda row: row["due"])
+
+
+def due_date_of(card: dict, month: str) -> date | None:
+    """Vencimento da fatura de `month`: o que o banco informou; depois, o mesmo dia da última fatura conhecida."""
+    rows = _known(card)
+    for row in rows:
+        if month_key(row["due"]) == month:
+            return row["due"]
+    if rows:
+        return clamp_day(parse_month(month), rows[-1]["due"].day)
+    return clamp_day(parse_month(month), card["due_day"]) if card.get("due_day") else None
+
+
+def closing_of(card: dict, month: str) -> date | None:
+    rows = _known(card)
+    for row in rows:
+        if month_key(row["due"]) == month:
+            return row["closing"]
+    if rows:
+        gap = (rows[-1]["due"] - rows[-1]["closing"]).days  # o fechamento anda junto com o vencimento
+        return due_date_of(card, month) - timedelta(days=gap)
+    return None
+
+
+def _skipped(card: dict) -> set[str]:
+    """Meses sem fatura: o banco mudou o vencimento e o ciclo anterior ficou mais longo (a fatura de novembro virou a de dezembro)."""
+    rows, out = _known(card), set()
+    for before, after in zip(rows, rows[1:]):
+        month = add_months(first_of(before["due"]), 1)
+        while month < first_of(after["due"]):
+            out.add(month_key(month))
+            month = add_months(month, 1)
+    return out
+
+
+def prev_closing(card: dict, month: str) -> date | None:
+    """Fechamento da fatura anterior a `month`: de onde começa o ciclo dela."""
+    skipped, back = _skipped(card), add_months(parse_month(month), -1)
+    while month_key(back) in skipped:
+        back = add_months(back, -1)
+    return closing_date(card, month_key(back))
+
+
 def due_shift(card: dict) -> int:
     """1 quando o vencimento cai no mês seguinte ao fechamento (vence dia 10, fecha dia 29)."""
+    if _known(card):
+        return 0
     closing, due = card.get("closing_day"), card.get("due_day")
     return 1 if closing and due and due < closing else 0
 
 
 def dates_trusted(card: dict) -> bool:
     """Fechamento e vencimento informados e diferentes: o banco costuma repetir um padrão (dia 1 e dia 1)."""
+    if _known(card):
+        return True
     closing, due = card.get("closing_day"), card.get("due_day")
     return bool(closing and due and closing != due)
 
@@ -315,6 +365,14 @@ def bill_month_of(tx: dict, card: dict, fallback: str) -> str:
     carregam a data da compra original, e a cartões sem datas confiáveis.
     """
     closing, due, day = card.get("closing_day"), card.get("due_day"), tx["date"]
+    if _known(card) and day and not (tx["bill_month"] and tx["inst_total"]):
+        base = first_of(day)
+        skipped = _skipped(card)
+        for step in (0, 1, 2, -1):
+            month = month_key(add_months(base, step))
+            before = prev_closing(card, month)
+            if month not in skipped and before and before < day <= closing_of(card, month):
+                return month
     by_label = bool(tx["bill_month"]) and (tx["inst_total"] or not dates_trusted(card) or not day)
     if by_label:
         return month_key(add_months(parse_month(tx["bill_month"]), due_shift(card)))
@@ -335,6 +393,8 @@ def bill_value(tx: dict) -> int:
 
 def closing_date(card: dict, month: str) -> date | None:
     """Dia em que a fatura de `month` (mês do vencimento) fecha."""
+    if _known(card):
+        return closing_of(card, month)
     closing, due = card.get("closing_day"), card.get("due_day")
     if not closing:
         return None
@@ -436,6 +496,9 @@ def card_months(card: dict, purchases: list[dict], plans: list[dict], today: dat
         posted_total = max(posted.get(month, 0), 0)
         if hint and hint[0] == month and hint[1] > posted_total:
             posted_total = hint[1]
+        known = _known(card)
+        if known and month == month_key(add_months(first_of(known[-1]["due"]), 1)):
+            posted_total = max(posted_total - known[-1]["credit_cents"], 0)  # sobra paga na fatura anterior abate esta
         out.append({"month": month, "posted_cents": posted_total, "installments_cents": projected,
                     "estimated_cents": estimated, "total_cents": posted_total + projected + estimated, "open": is_open,
                     "closing_date": closes.isoformat() if closes else None, "locked": False, "items": items})

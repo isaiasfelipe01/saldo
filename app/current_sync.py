@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from collections import Counter, defaultdict
 
+from app import card_bills
 from app import rules
 from app.database import supabase_client
 from app.pluggy import PluggyClient
@@ -333,6 +334,10 @@ def sync_all(user_id: str, client: PluggyClient, only_item_id: str | None = None
         rules.apply_all(user_id)
     except Exception:
         pass  # regras automáticas são um extra: uma falha aqui não pode derrubar a sincronização
+    try:
+        card_bills.sync_card_bills(client, user_id)
+    except Exception:
+        pass  # as datas das faturas são um extra: sem elas valem as datas do cartão
     result = {**totals, "institutions_succeeded": succeeded,
               "institutions_failed": len(errors), "errors": errors,
               "status": "success" if not errors else "error", "finished_at": _now()}

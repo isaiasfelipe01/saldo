@@ -114,7 +114,7 @@ def card_overview(ctx: dict, dismissed=frozenset(), categories: dict | None = No
         closes = pl.to_date(focus.get("closing_date"))
         opens = None
         if closes:
-            before = pl.closing_date(card, pl.month_key(pl.add_months(pl.parse_month(focus["month"]), -1)))
+            before = pl.prev_closing(card, focus["month"])
             opens = before + timedelta(days=1) if before else None
         pct = None
         if closes and opens and closes > opens:
@@ -142,10 +142,12 @@ def card_overview(ctx: dict, dismissed=frozenset(), categories: dict | None = No
         check = None
         previous = pl.month_key(pl.add_months(pl.parse_month(focus["month"]), -1))
         last = entries.get(previous)
-        if last and last.get("paid_cents"):
+        listed = next((row for row in card.get("calendar") or [] if pl.month_key(row["due"]) == previous), None)
+        bank = listed["total_cents"] if listed and listed["total_cents"] > 0 else (last or {}).get("paid_cents")
+        if last and bank:
             app = last["posted_cents"] + last["installments_cents"]
             check = {"month": previous, "label": _NAMES[int(previous[5:7]) - 1], "app_cents": app,
-                     "bank_cents": int(last["paid_cents"]), "difference_cents": int(last["paid_cents"]) - app}
+                     "bank_cents": int(bank), "difference_cents": int(bank) - app}
         for entry in view["months"][:4]:
             fig = month_figures(entry, subs)
             slot = months_total.setdefault(entry["month"], {"certain_cents": 0, "may_add_cents": 0})
