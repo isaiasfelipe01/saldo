@@ -421,7 +421,7 @@ def next_month_plan(ctx: dict, categories: list[dict]) -> dict:
         closes = entry.get("closing_date")
         note = (f"fecha em {closes[8:10]}/{closes[5:7]}" if closes else "datas do cartão a confirmar")
         if estimated:
-            note += " · o restante é a média das últimas faturas"
+            note += " · resto pela média"
         items.append({"kind": "card", "label": view["name"], "certain_cents": certain, "estimated_cents": estimated,
                       "due_date": entry.get("due_date"), "note": note, "installments_cents": entry["installments_cents"]})
     bills = {bill["id"]: bill for bill in ctx["bills"]}
@@ -430,7 +430,7 @@ def next_month_plan(ctx: dict, categories: list[dict]) -> dict:
         if (not bill or bill["kind"] in ("card", "tracker") or not bill["active"] or row["status"] == "skipped"
                 or pl.month_key(row["month"]) != month):
             continue
-        note = {"variable": "valor estimado pela média", "installment": "parcela"}.get(bill["kind"], "conta fixa")
+        note = {"variable": "estimado pela média", "installment": "parcela"}.get(bill["kind"], "conta fixa")
         if bill["kind"] == "installment" and row.get("installment_number") and bill.get("installment_count"):
             note = f"parcela {row['installment_number']}/{bill['installment_count']}"
         variable = bill["kind"] == "variable"
