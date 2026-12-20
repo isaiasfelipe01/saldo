@@ -83,7 +83,8 @@ def card_hint(card: dict) -> tuple[str, int] | None:
     """Fatura que o próprio cartão informa: vencimento (mês) e valor em aberto."""
     due = pl.to_date(((card.get("raw_payload") or {}).get("creditData") or {}).get("balanceDueDate"))
     cents = int(card.get("current_bill_cents") or 0)
-    return (pl.month_key(due), cents) if due and cents > 0 else None
+    # Vencimento que já passou: o banco está falando de uma fatura antiga, não da aberta.
+    return (pl.month_key(due), cents) if due and cents > 0 and due >= pl.today_br() else None
 
 
 def _ensure_card_bills(user_id: str, bills: list[dict], cards: list[dict]) -> list[dict]:
@@ -125,6 +126,31 @@ def _ensure_occurrences(user_id: str, bills: list[dict], occurrences: list[dict]
     return bool(fresh)
 
 
+def closed_invoice_patch(row: dict, certain: int, due: date, closed: bool) -> dict:
+    """O que gravar numa fatura fechada: o valor é a soma das compras entre um fechamento e o outro.
+
+    Compras que chegam depois do fechamento e datas do cartão corrigidas mudam a soma, então ela é refeita
+    enquanto a fatura está fechada, mesmo depois de paga: o valor pago não muda, e a diferença aparece em
+    "conferir com o banco". Se um pagamento detectado automaticamente cobre bem menos que a soma (pagou antes
+    de uma compra), a fatura volta a ficar em aberto só com o que falta. Pagamento confirmado à mão nunca reabre.
+    """
+    patch: dict = {}
+    if closed and not row.get("locked"):
+        patch["locked"] = True
+    elif not closed and row.get("locked") and row["status"] == "pending":
+        patch["locked"] = False  # datas do cartão corrigidas: a fatura ainda não fechou
+    status, auto = row["status"], row.get("paid_via") == "auto"
+    if certain > 0 and (status == "pending" or not row["expected_cents"] or status == "paid"):
+        if row["expected_cents"] != certain:
+            patch["expected_cents"] = certain
+        if status == "pending" and row["due_date"] != due.isoformat():
+            patch["due_date"] = due.isoformat()
+        paid = int(row.get("paid_cents") or 0)
+        if status == "paid" and auto and paid and paid < certain * 0.9 and certain - paid > 2000:
+            patch["status"] = "pending"
+    return patch
+
+
 def _sync_card_occurrences(user_id: str, bills: list[dict], cards: list[dict], occurrences: list[dict],
                            txs: list[dict], today: date) -> bool:
     card_bill = {str(bill["credit_card_id"]): bill for bill in bills if bill["kind"] == "card"}
@@ -151,16 +177,13 @@ def _sync_card_occurrences(user_id: str, bills: list[dict], cards: list[dict], o
                     "month": month.isoformat(), "expected_cents": certain, "locked": closed,
                 }, on_conflict="bill_id,due_date", ignore_duplicates=True).execute()
                 changed = True
-            elif row.get("locked"):
-                continue  # fatura fechada: o valor gravado é o valor da fatura
-            elif closed:
-                # Fechou: grava o valor certo de uma vez. Fatura já paga ou confirmada à mão mantém o valor dela.
-                patch = {"locked": True, "updated_at": _now()}
-                if row["status"] == "pending" or not row["expected_cents"]:
-                    patch.update(expected_cents=certain, due_date=due.isoformat())
-                (supabase_client.table("bill_occurrences").update(patch)
-                 .eq("id", row["id"]).eq("user_id", user_id).execute())
-                changed = True
+            elif closed or row.get("locked"):
+                patch = closed_invoice_patch(row, certain, due, closed)
+                if patch:
+                    patch["updated_at"] = _now()
+                    (supabase_client.table("bill_occurrences").update(patch)
+                     .eq("id", row["id"]).eq("user_id", user_id).execute())
+                    changed = True
             elif row["status"] == "pending" and (row["expected_cents"] != certain
                                                  or row["due_date"] != due.isoformat()):
                 (supabase_client.table("bill_occurrences")
