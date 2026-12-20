@@ -388,6 +388,69 @@ def _forecast(ctx: dict, months: int) -> list[dict]:
     return result
 
 
+def _dismissed(user_id: str) -> list[dict]:
+    """Sugestões que a pessoa recusou, no formato de conta para entrarem na lista de "já coberto"."""
+    rows = _select("bill_suggestion_dismissals", user_id, "key")
+    return [{"name": row["key"], "match_keywords": [row["key"]]} for row in rows]
+
+
+def _suggest(user_id: str, ctx: dict) -> list[dict]:
+    covered = [b for b in ctx["bills"] if b["kind"] != "card"] + _dismissed(user_id)
+    found = pl.suggest_bills(ctx["txs"], covered, ctx["today"])
+    for item in found:
+        item["key"] = item["keywords"][0]
+    return found
+
+
+def next_month_plan(ctx: dict, categories: list[dict]) -> dict:
+    """Tudo que deve sair no mês que vem: contas, faturas dos cartões e gastos habituais acompanhados.
+
+    "certo" é o que já está lançado ou cadastrado; "estimado" é média (cartão ainda aberto, gasto habitual).
+    """
+    today = ctx["today"]
+    month = pl.month_key(pl.add_months(pl.first_of(today), 1))
+    items: list[dict] = []
+    for card in ctx["cards"]:
+        view = _card_view(card, ctx, months=3)
+        entry = next((e for e in view["months"] if e["month"] == month), None)
+        if not entry:
+            continue
+        certain, estimated = entry["posted_cents"] + entry["installments_cents"], entry["estimated_cents"]
+        if certain + estimated <= 0:
+            continue
+        closes = entry.get("closing_date")
+        note = (f"fecha em {closes[8:10]}/{closes[5:7]}" if closes else "datas do cartão a confirmar")
+        if estimated:
+            note += " · o restante é a média das últimas faturas"
+        items.append({"kind": "card", "label": view["name"], "certain_cents": certain, "estimated_cents": estimated,
+                      "due_date": entry.get("due_date"), "note": note, "installments_cents": entry["installments_cents"]})
+    bills = {bill["id"]: bill for bill in ctx["bills"]}
+    for row in ctx["occurrences"]:
+        bill = bills.get(row["bill_id"])
+        if (not bill or bill["kind"] in ("card", "tracker") or not bill["active"] or row["status"] == "skipped"
+                or pl.month_key(row["month"]) != month):
+            continue
+        note = {"variable": "valor estimado pela média", "installment": "parcela"}.get(bill["kind"], "conta fixa")
+        if bill["kind"] == "installment" and row.get("installment_number") and bill.get("installment_count"):
+            note = f"parcela {row['installment_number']}/{bill['installment_count']}"
+        variable = bill["kind"] == "variable"
+        items.append({"kind": bill["kind"], "label": bill["name"],
+                      "certain_cents": 0 if variable else row["expected_cents"],
+                      "estimated_cents": row["expected_cents"] if variable else 0,
+                      "due_date": row["due_date"].isoformat(), "note": note, "installments_cents": 0})
+    for view in _tracker_views(ctx, categories):
+        if view["average_cents"] > 0:
+            items.append({"kind": "tracker", "label": view["name"], "certain_cents": 0, "estimated_cents": view["average_cents"],
+                          "due_date": None, "note": "gasto habitual · média dos 3 meses", "installments_cents": 0})
+    items.sort(key=lambda item: (item["due_date"] is None, item["due_date"] or "", item["label"]))
+    certain = sum(item["certain_cents"] for item in items)
+    estimated = sum(item["estimated_cents"] for item in items)
+    groups = {"bills": ("fixed", "variable", "installment"), "cards": ("card",), "usual": ("tracker",)}
+    return {"month": month, "certain_cents": certain, "estimated_cents": estimated, "total_cents": certain + estimated,
+            "groups": [{"id": gid, "total_cents": sum(i["certain_cents"] + i["estimated_cents"] for i in items if i["kind"] in kinds),
+                        "items": [i for i in items if i["kind"] in kinds]} for gid, kinds in groups.items()]}
+
+
 def _tracker_views(ctx: dict, categories: list[dict]) -> list[dict]:
     views = []
     for bill in ctx["bills"]:
@@ -425,7 +488,7 @@ def home(user_id: str = Depends(_user_id)):
         "forecast": [{k: m[k] for k in ("month", "total_cents", "committed_cents", "estimated_cents")} for m in forecast],
         "cards": [_card_view(card, ctx, months=3) for card in ctx["cards"]],
         "trackers": _tracker_views(ctx, categories),
-        "suggestions": len(pl.suggest_bills(ctx["txs"], [b for b in ctx["bills"] if b["kind"] != "card"], today)),
+        "suggestions": len(_suggest(user_id, ctx)),
     }
 
 
@@ -480,8 +543,24 @@ def trackers(user_id: str = Depends(_user_id)):
 
 @router.get("/suggestions")
 def suggestions(user_id: str = Depends(_user_id)):
+    return {"suggestions": _suggest(user_id, refresh(user_id))}
+
+
+class DismissInput(BaseModel):
+    key: str = Field(min_length=1, max_length=120)
+
+
+@router.post("/suggestions/dismiss", status_code=204)
+def dismiss_suggestion(data: DismissInput, user_id: str = Depends(_user_id)):
+    """Não sugerir mais esse gasto."""
+    supabase_client.table("bill_suggestion_dismissals").upsert(
+        {"user_id": user_id, "key": data.key.strip().lower()}, on_conflict="user_id,key").execute()
+
+
+@router.get("/next-month")
+def next_month(user_id: str = Depends(_user_id)):
     ctx = refresh(user_id)
-    return {"suggestions": pl.suggest_bills(ctx["txs"], [b for b in ctx["bills"] if b["kind"] != "card"], ctx["today"])}
+    return {**next_month_plan(ctx, _rows("categories", user_id)), "suggestions": _suggest(user_id, ctx)}
 
 
 @router.get("/reminders")
