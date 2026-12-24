@@ -15,22 +15,41 @@ router = APIRouter(prefix="/v2", tags=["investimentos"])
 
 EARNING_WORDS = ("rendiment", "rentab", "juros", "remunera")
 MONTHS = 12
+MAX_MOVES = 400
+# O que buscar além dos lançamentos já classificados como investimento (a Pluggy classifica as caixinhas como
+# transferência, gasto ou entrada, conforme o mês).
+_CANDIDATES = ",".join(["transaction_nature.eq.investment_transfer"] + [
+    f"{column}.ilike.{start}*" for column in ("description", "original_description") for start in ("Dinheiro ", "Aplica", "Resgate")])
 
 
-def _kind(tx: dict) -> str:
-    """Rendimento, aplicação (dinheiro saindo da conta para investir) ou resgate (voltando)."""
-    text = f"{tx.get('description') or ''} {tx.get('original_description') or ''}".lower()
-    if tx.get("transaction_type") == "income" and any(word in text for word in EARNING_WORDS):
+def flow_kind(tx: dict, investment_accounts=frozenset()) -> str | None:
+    """Rendimento, aplicação (dinheiro saindo da conta para guardar) ou resgate (voltando). Nulo: não é nada disso.
+
+    O mesmo aporte costuma chegar em dobro, e só um lado conta: o do extrato da conta. O outro é a conta do próprio
+    investimento ("Transação", com o sinal trocado) ou, no Mercado Pago, uma linha igual sem o nome da caixinha
+    ("Dinheiro reservado" entrando ao lado de "Dinheiro reservado VIAGEM" saindo).
+    """
+    if str(tx.get("financial_account_id")) in investment_accounts:
+        return None
+    income = tx.get("transaction_type") == "income"
+    invested = tx.get("transaction_nature", "investment_transfer") == "investment_transfer"
+    texts = [pl.fold(tx.get(key)) for key in ("original_description", "description")]
+    if invested and income and any(word in text for text in texts for word in EARNING_WORDS):
         return "earning"
-    return "withdrawal" if tx.get("transaction_type") == "income" else "application"
+    if any(pl.PUT_AWAY.match(text) for text in texts):
+        return None if income else "application"
+    if any(pl.TAKEN_BACK.match(text) for text in texts):
+        return "withdrawal" if income else None
+    return ("withdrawal" if income else "application") if invested else None
 
 
 def _transfers(user_id: str) -> list[dict]:
     rows, offset = [], 0
     while True:
         page = (supabase_client.table("transactions")
-                .select("id,description,original_description,amount_cents,transaction_type,transaction_date,financial_account_id")
-                .eq("user_id", user_id).eq("transaction_nature", "investment_transfer")
+                .select("id,description,original_description,amount_cents,transaction_type,transaction_nature,"
+                        "transaction_date,financial_account_id")
+                .eq("user_id", user_id).or_(_CANDIDATES)
                 .order("transaction_date", desc=True).range(offset, offset + 999).execute().data or [])
         rows.extend(page)
         if len(page) < 1000:
@@ -109,8 +128,10 @@ def build(accounts: list[dict], investments: list[dict], txs: list[dict], today:
     active = active_positions(accounts, investments)
     invested = sum(p["balance_cents"] for p in active)
 
+    own = {str(a["id"]) for a in accounts if _kind_of(a) == "INVESTMENT"}
     flows = [{"id": str(t["id"]), "date": _day(t["transaction_date"]), "name": (t.get("description") or "Movimentação").strip(),
-              "kind": _kind(t), "amount_cents": abs(int(t.get("amount_cents") or 0))} for t in txs if t.get("transaction_date")]
+              "kind": flow_kind(t, own), "amount_cents": abs(int(t.get("amount_cents") or 0))} for t in txs if t.get("transaction_date")]
+    flows = [f for f in flows if f["kind"] and f["date"] <= today.isoformat()]
     first = pl.add_months(pl.first_of(today), -(MONTHS - 1))
     months = []
     by_month: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
@@ -121,6 +142,11 @@ def build(accounts: list[dict], investments: list[dict], txs: list[dict], today:
         m = by_month.get(key, {})
         months.append({"month": key, "earned_cents": m.get("earning", 0), "applied_cents": m.get("application", 0),
                        "withdrawn_cents": m.get("withdrawal", 0)})
+    # O banco só informa o saldo de hoje. O fim de cada mês anterior sai dele, desfazendo o que entrou, saiu e rendeu depois.
+    level = invested
+    for entry in reversed(months):
+        entry["balance_cents"] = max(level, 0)
+        level -= entry["applied_cents"] - entry["withdrawn_cents"] + entry["earned_cents"]
 
     def total(kind, since=None):
         return sum(f["amount_cents"] for f in flows if f["kind"] == kind and (since is None or f["date"] >= since))
@@ -152,7 +178,7 @@ def build(accounts: list[dict], investments: list[dict], txs: list[dict], today:
         "months": months,
         "positions": positions,
         "closed": closed,
-        "movements": flows[:60],
+        "movements": [f for f in flows if f["date"] >= year_start][:MAX_MOVES],
     }
 
 

@@ -97,6 +97,7 @@ def _normalise_transaction(row: dict, cards_by_account: dict) -> dict:
         "is_provision": bool(row.get("is_provision", False)),
         "excluded_from_income_expense": bool(excluded),
         "excluded_from_category_analytics": bool(excluded_category),
+        "cancelled_on": row.get("cancelled_on"),
     }
 
 
@@ -104,7 +105,7 @@ def _summary_totals(transactions: list[dict]) -> tuple[int, int, int]:
     """Separate account cash flow from card purchases and refunds."""
     income = account_expense = card_expense = 0
     for row in transactions:
-        if (row["is_provision"] or row["excluded_from_income_expense"] or
+        if (row["is_provision"] or row["excluded_from_income_expense"] or row.get("cancelled_on") or
                 row["transaction_nature"] in ("card_bill_payment", "internal_transfer", "investment_transfer")):
             continue
         nature = row["transaction_nature"]

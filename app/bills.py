@@ -24,6 +24,7 @@ TX_COLUMNS = ("id,description,amount_cents,transaction_date,transaction_type,tra
               "financial_account_id,credit_card_id,excluded_from_income_expense,is_provision,"
               "ccm:raw_payload->creditCardMetadata,raw_description:raw_payload->>descriptionRaw,"
               "raw_category:raw_payload->>category")
+CANCEL_COLUMNS = ",cancelled_on,cancelled_mode"
 
 _refreshed: dict[str, float] = {}
 _tx_cache: dict[str, tuple[float, list[dict]]] = {}
@@ -61,7 +62,12 @@ def _transactions(user_id: str, today: date) -> list[dict]:
     if cached and time.time() - cached[0] < STALE_AFTER:
         return cached[1]
     since = pl.add_months(pl.first_of(today), -6).isoformat()
-    rows = _select("transactions", user_id, TX_COLUMNS, transaction_date=("gte", since))
+    try:
+        rows = _select("transactions", user_id, TX_COLUMNS + CANCEL_COLUMNS, transaction_date=("gte", since))
+    except Exception as error:
+        if "cancelled_" not in str(error):
+            raise
+        rows = _select("transactions", user_id, TX_COLUMNS, transaction_date=("gte", since))  # banco ainda sem o campo
     txs = [pl.prep_tx(row) for row in rows]
     _tx_cache[user_id] = (time.time(), txs)
     return txs
@@ -86,6 +92,29 @@ def card_hint(card: dict) -> tuple[str, int] | None:
     cents = int(card.get("current_bill_cents") or 0)
     # Vencimento que já passou: o banco está falando de uma fatura antiga, não da aberta.
     return (pl.month_key(due), cents) if due and cents > 0 and due >= pl.today_br() else None
+
+
+def _hint(card: dict, purchases: list[dict]) -> tuple[str, int] | None:
+    """O valor informado pelo cartão, menos quando há compra cancelada: ele pode ainda contar a compra."""
+    return None if any(tx.get("cancelled_on") for tx in purchases) else card_hint(card)
+
+
+def _spread_cancellations(user_id: str, cards: list[dict], txs: list[dict], today: date) -> None:
+    """Parcela que o banco listou depois da marcação e o estorno que chegou ganham a mesma marca da compra."""
+    for card in cards:
+        purchases = pl.card_purchases(str(card["id"]), txs)
+        by_id = {tx["id"]: tx for tx in purchases}
+        for group, effect in pl.cancelled_groups(card, purchases, today):
+            source = next(tx for tx in group if tx.get("cancelled_on"))
+            missing = [row_id for row_id in [tx["id"] for tx in group] + effect["refund_ids"]
+                       if not by_id[row_id].get("cancelled_on")]
+            if not missing:
+                continue
+            mark = {"cancelled_on": source["cancelled_on"], "cancelled_mode": source.get("cancelled_mode")}
+            (supabase_client.table("transactions").update({**mark, "cancelled_on": mark["cancelled_on"].isoformat()})
+             .eq("user_id", user_id).in_("id", missing).execute())
+            for row_id in missing:
+                by_id[row_id].update(mark)
 
 
 def _ensure_card_bills(user_id: str, bills: list[dict], cards: list[dict]) -> list[dict]:
@@ -161,10 +190,9 @@ def _sync_card_occurrences(user_id: str, bills: list[dict], cards: list[dict], o
         bill = card_bill.get(str(card["id"]))
         if not bill or not (card.get("calendar") or card.get("due_day")):
             continue
-        card_id = str(card["id"])
-        purchases = pl.card_purchases(card_id, txs)
+        purchases = pl.invoice_purchases(card, txs, today)
         plans = pl.installment_plans(card, purchases, today)
-        for entry in pl.card_months(card, purchases, plans, today, count=4, hint=card_hint(card)):
+        for entry in pl.card_months(card, purchases, plans, today, count=4, hint=_hint(card, purchases)):
             certain = entry["posted_cents"] + entry["installments_cents"]
             month = pl.parse_month(entry["month"])
             due = pl.due_date_of(card, entry["month"])
@@ -229,6 +257,7 @@ def refresh(user_id: str, force: bool = False) -> dict:
     occurrences = _select("bill_occurrences", user_id, month=("gte", start))
     if stale:
         bills = _ensure_card_bills(user_id, bills, cards)
+        _spread_cancellations(user_id, cards, txs, today)
         changed = _ensure_occurrences(user_id, bills, occurrences, today)
         changed |= _sync_card_occurrences(user_id, bills, cards, occurrences, txs, today)
         occurrences = _select("bill_occurrences", user_id, month=("gte", start)) if changed else occurrences
@@ -311,11 +340,11 @@ def _totals(views: list[dict]) -> dict:
 
 def _card_view(card: dict, ctx: dict, months: int = 13) -> dict:
     today, card_id = ctx["today"], str(card["id"])
-    purchases = pl.card_purchases(card_id, ctx["txs"])
+    purchases = pl.invoice_purchases(card, ctx["txs"], today)
     plans = pl.installment_plans(card, purchases, today)
     bill = next((b for b in ctx["bills"] if b.get("credit_card_id") == card_id and b["kind"] == "card"), None)
     occurrences = {pl.month_key(r["month"]): r for r in ctx["occurrences"] if bill and r["bill_id"] == bill["id"]}
-    entries = pl.card_months(card, purchases, plans, today, count=months, hint=card_hint(card))
+    entries = pl.card_months(card, purchases, plans, today, count=months, hint=_hint(card, purchases))
     fallback = pl.card_fallback_month(card, purchases, today)
     for entry in entries:
         row = occurrences.get(entry["month"])
@@ -335,7 +364,7 @@ def _card_view(card: dict, ctx: dict, months: int = 13) -> dict:
     focus = (open_entries or [e for e in entries if e["month"] == pl.month_key(today)])[0]
     bill_rows = sorted(((tx, pl.bill_month_of(tx, card, fallback)) for tx in purchases),
                        key=lambda pair: pair[0]["date"] or today, reverse=True)
-    bill_rows = [(tx, month) for tx, month in bill_rows if month >= first_month]
+    bill_rows = [(tx, month) for tx, month in bill_rows if month >= first_month and not tx.get("hidden")]
     limit = int(card.get("limit_total_cents") or 0)
     available = card.get("limit_available_cents")
     return {
@@ -347,8 +376,11 @@ def _card_view(card: dict, ctx: dict, months: int = 13) -> dict:
         "focus_month": focus["month"], "months": entries,
         "purchases": [{"id": tx["id"], "description": tx["description"], "amount_cents": pl.bill_value(tx),
                        "date": tx["date"].isoformat() if tx["date"] else None, "category_id": tx["category_id"],
-                       "installment_number": tx["inst_number"], "installment_total": tx["inst_total"],
-                       "bill_month": month}
+                       "installment_number": tx["inst_number"],
+                       "installment_total": None if tx.get("cancel_credit") else tx["inst_total"],
+                       "bill_month": month, "cancelled": bool(tx.get("cancelled_on")), "original_cents": tx["amount_cents"],
+                       "cancelled_on": tx["cancelled_on"].isoformat() if tx.get("cancelled_on") else None,
+                       "cancel_credit": bool(tx.get("cancel_credit"))}
                       for tx, month in bill_rows[:250]],
         "plans": [{k: v for k, v in plan.items() if k not in ("months", "seen", "amounts")} for plan in plans],
     }
@@ -538,7 +570,7 @@ def installments(user_id: str = Depends(_user_id)):
     current = pl.month_key(ctx["today"])
     plans, by_month = [], {}
     for card in ctx["cards"]:
-        purchases = pl.card_purchases(str(card["id"]), ctx["txs"])
+        purchases = pl.invoice_purchases(card, ctx["txs"], ctx["today"])
         for plan in pl.installment_plans(card, purchases, ctx["today"]):
             for number, month in plan["months"].items():
                 if month >= current:
@@ -684,6 +716,7 @@ def create_bill(data: BillInput, user_id: str = Depends(_user_id)):
 
 class BillEdit(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    kind: Optional[str] = None
     amount_cents: Optional[int] = Field(default=None, ge=0)
     due_day: Optional[int] = Field(default=None, ge=1, le=31)
     category_id: Optional[UUID] = None
@@ -711,6 +744,13 @@ def edit_bill(bill_id: UUID, data: BillEdit, user_id: str = Depends(_user_id)):
     for key in ("amount_cents", "due_day", "active"):
         if key in changes and changes[key] is not None:
             update[key] = changes[key]
+    if changes.get("kind") and changes["kind"] != bill["kind"]:
+        # Parcelada tem as parcelas já gravadas e gasto acompanhado não tem vencimento: não dá para virar outra coisa.
+        if {changes["kind"], bill["kind"]} != {"fixed", "variable"}:
+            raise HTTPException(status_code=422, detail="Só dá para trocar o tipo entre fixa e variável.")
+        if changes["kind"] == "fixed" and not (update.get("amount_cents") or bill.get("amount_cents")):
+            raise HTTPException(status_code=422, detail="Informe o valor da conta.")
+        update["kind"] = changes["kind"]
     if "keywords" in changes:
         update["match_keywords"] = _clean_keywords(changes["keywords"] or [])
     if "category_id" in changes:

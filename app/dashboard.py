@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from app import flow as fl
 from app import planner as pl
 from app import rules
-from app.bills import _now, _select, _views, invalidate, refresh
+from app.bills import _definition, _now, _select, _views, invalidate, refresh
 from app.database import supabase_client
 from app.invest import active_positions
 from app.mobile import _rows, _user_id
@@ -94,6 +94,8 @@ def dashboard(days: int = Query(5, ge=1, le=30), user_id: str = Depends(_user_id
         "to_pay": {"count": cycle["count"], "cents": cycle["total_cents"], "month": cycle["month"],
                    "first_due": cycle["first_due"], "last_due": cycle["last_due"]},
         "open": cycle["items"],
+        # Tudo que a pessoa cadastrou, inclusive o que não tem cobrança neste mês. A fatura do cartão vem sozinha.
+        "registered": [_definition(bill) for bill in ctx["bills"] if bill["kind"] != "card" and bill["active"]],
         "paid": {"month": month, "items": paid,
                  "total_cents": sum((v["paid_cents"] or v["expected_cents"]) for v in paid if v["status"] == "paid")},
         "forecast": {"date": month_end.isoformat(), "incomes_cents": expected_in,
@@ -264,4 +266,34 @@ def set_living_cost(category_id: UUID, data: LivingCostInput, user_id: str = Dep
                 if row.get("type") == "expense" and (row.get("name") or "").startswith(name + pl.SEPARATOR)]
     (supabase_client.table("categories").update({"living_cost": data.living_cost, "updated_at": _now()})
      .eq("user_id", user_id).in_("id", ids).execute())
+    return sorted(_rows("categories", user_id), key=lambda row: row.get("name") or "")
+
+
+# --------------------------------------------------------------------------- limite de gasto por categoria
+
+class CategoryLimitInput(BaseModel):
+    """Limite por mês, em centavos; nulo tira o limite."""
+    monthly_limit_cents: Optional[int] = Field(gt=0, le=100_000_000_000)
+
+
+@router.put("/categories/{category_id}/limit")
+def set_category_limit(category_id: UUID, data: CategoryLimitInput, user_id: str = Depends(_user_id)):
+    """Define ou tira o limite mensal de uma categoria. O da principal já vale para a soma das subcategorias dela,
+    então, ao contrário do custo de vida, elas não são alteradas."""
+    categories = _rows("categories", user_id)
+    target = next((row for row in categories if str(row["id"]) == str(category_id)), None)
+    if not target:
+        raise HTTPException(status_code=404, detail="Categoria não encontrada.")
+    if target.get("type") != "expense":
+        raise HTTPException(status_code=422, detail="Só categorias de despesa podem ter limite.")
+    if data.monthly_limit_cents is not None and str(target["id"]) in fl.outside_spending_ids(categories):
+        raise HTTPException(status_code=422, detail="Esta categoria não conta como gasto, então não pode ter limite.")
+    try:
+        (supabase_client.table("categories").update({"monthly_limit_cents": data.monthly_limit_cents, "updated_at": _now()})
+         .eq("user_id", user_id).eq("id", str(target["id"])).execute())
+    except Exception as error:
+        if "monthly_limit_cents" not in str(error):
+            raise
+        raise HTTPException(status_code=503, detail="Falta criar o campo do limite no banco de dados "
+                                                    "(supabase_category_limit.sql).") from error
     return sorted(_rows("categories", user_id), key=lambda row: row.get("name") or "")

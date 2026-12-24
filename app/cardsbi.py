@@ -36,7 +36,8 @@ def detect_subscriptions(card: dict, purchases: list[dict], today: date, dismiss
     since = pl.add_months(pl.first_of(today), -5)
     groups: dict[str, list[dict]] = defaultdict(list)
     for tx in purchases:
-        if tx["nature"] != "credit_card_purchase" or tx["inst_total"] or not tx["date"] or tx["date"] < since:
+        if (tx["nature"] != "credit_card_purchase" or tx["inst_total"] or not tx["date"] or tx["date"] < since
+                or tx.get("cancelled_on")):
             continue
         key = pl.merchant_key(tx["description"])
         if key and key not in dismissed:
@@ -126,10 +127,19 @@ def card_overview(ctx: dict, dismissed=frozenset(), categories: dict | None = No
                 continue
             bought = pl.to_date(item["date"])
             sub = pl.merchant_key(item["description"]) in sub_keys
-            note = (f"Parcela {item['installment_number']}/{item['installment_total']}" if item["installment_total"]
+            note = ("Crédito da compra cancelada" if item["cancel_credit"]
+                    else f"Parcela {item['installment_number']}/{item['installment_total']}" if item["installment_total"]
                     else "Assinatura, repete todo mês" if sub else categories.get(item["category_id"], "Sem categoria"))
+            if item["cancelled"] and not item["cancel_credit"]:
+                note += ", cancelada"
             buys.append({"date": item["date"], "name": pl.display_name(item["description"]), "note": note,
-                         "amount_cents": item["amount_cents"], "day": bought.day if bought else None})
+                         "amount_cents": item["amount_cents"], "day": bought.day if bought else None,
+                         # O que o app precisa para abrir o lançamento, que pode ser de um mês que ele não carregou.
+                         "id": item["id"].removeprefix("cancel:"), "description": item["description"],
+                         "category_id": item["category_id"], "installment_number": item["installment_number"],
+                         "installment_total": item["installment_total"], "bill_month": item["bill_month"],
+                         "cancelled": item["cancelled"], "cancelled_on": item["cancelled_on"], "original_cents": item["original_cents"],
+                         "credit": item["amount_cents"] < 0})
         future = []
         for month in sorted(m for m in entries if m > focus["month"])[:4]:
             fig = month_figures(entries[month], subs)

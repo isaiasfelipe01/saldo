@@ -135,6 +135,17 @@ def is_card_payment(row: dict) -> bool:
     return fold(row.get("raw_category")) == "credit card payment" or bool(_PAYMENT_TEXT.search(text))
 
 
+# Como os bancos escrevem no extrato da conta o dinheiro que vai para caixinha/CDB e o que volta.
+PUT_AWAY = re.compile(r"^(dinheiro (reservado|guardado)|aplicac(ao|oes))\b")
+TAKEN_BACK = re.compile(r"^(dinheiro (retirado|resgatado)|resgate)\b(?!.*(pontos|cashback|milhas))")
+
+
+def is_savings_move(row: dict) -> bool:
+    """Dinheiro que só foi para a caixinha/CDB ou voltou: não é gasto nem entrada, mesmo que a Pluggy diga que é."""
+    texts = [fold(row.get(key)) for key in ("raw_description", "original_description", "description")]
+    return any(PUT_AWAY.match(text) or TAKEN_BACK.match(text) for text in texts)
+
+
 def prep_tx(row: dict) -> dict:
     """Linha do banco → estrutura enxuta. `ccm`/`raw_description` vêm do raw_payload da Pluggy."""
     ccm = row.get("ccm") if isinstance(row.get("ccm"), dict) else {}
@@ -142,13 +153,18 @@ def prep_tx(row: dict) -> dict:
                "description": row.get("description")}
     is_card = bool(row.get("credit_card_id")) or bool(ccm)
     parcel = installment_info(payload) if is_card else None
+    nature = row.get("transaction_nature") or ""
+    if is_card and is_card_payment(row):
+        nature = "card_bill_payment"
+    elif not is_card and nature in ("income", "expense") and is_savings_move(row):
+        nature = "investment_transfer"
     return {
         "id": str(row["id"]),
         "description": row.get("description") or "",
         "amount_cents": abs(int(row.get("amount_cents") or 0)),
         "date": to_date(row.get("transaction_date")),
         "type": row.get("transaction_type") or "expense",
-        "nature": "card_bill_payment" if is_card and is_card_payment(row) else row.get("transaction_nature") or "",
+        "nature": nature,
         "category_id": str(row["category_id"]) if row.get("category_id") else None,
         "account_id": str(row["financial_account_id"]) if row.get("financial_account_id") else None,
         "card_id": str(row["credit_card_id"]) if row.get("credit_card_id") else None,
@@ -158,12 +174,15 @@ def prep_tx(row: dict) -> dict:
         "inst_number": parcel[0] if parcel else None,
         "inst_total": parcel[1] if parcel else None,
         "purchase_date": to_date(ccm.get("purchaseDate")),
+        # Compra que a pessoa marcou como cancelada (e o estorno dela, quando o banco manda).
+        "cancelled_on": to_date(row.get("cancelled_on")),
+        "cancelled_mode": row.get("cancelled_mode"),
     }
 
 
 def spend_value(tx: dict) -> int:
     """Quanto o lançamento pesa no gasto: compras somam, estornos de cartão abatem, o resto é zero."""
-    if tx["provision"] or tx["excluded"] or tx["nature"] in NOT_SPEND:
+    if tx["provision"] or tx["excluded"] or tx["nature"] in NOT_SPEND or tx.get("cancelled_on"):
         return 0
     if tx["nature"] == "credit_card_refund":
         return -tx["amount_cents"]
@@ -357,15 +376,25 @@ def dates_trusted(card: dict) -> bool:
     return bool(closing and due and closing != due)
 
 
+def _own_date(tx: dict) -> bool:
+    """A parcela traz a data em que ela mesma cai, e não a da compra (cada banco faz de um jeito).
+
+    A primeira cai na data da compra; as outras, cerca de um mês depois a cada número.
+    """
+    bought, number = tx.get("purchase_date"), tx.get("inst_number")
+    return bool(bought and number and tx["date"] and (tx["date"] - bought).days >= 25 * (number - 1))
+
+
 def bill_month_of(tx: dict, card: dict, fallback: str) -> str:
     """Mês do vencimento da fatura em que a compra entra.
 
     Com as datas do cartão confiáveis, vale a data da compra: é o que bate com o valor cobrado.
-    O rótulo da Pluggy (mês do fechamento, nem sempre consistente) serve às parcelas futuras, que
-    carregam a data da compra original, e a cartões sem datas confiáveis.
+    O rótulo da Pluggy (mês do fechamento, nem sempre consistente) serve às parcelas futuras que
+    carregam a data da compra original, e a cartões sem datas confiáveis. Parcela com data própria segue a data:
+    quando o banco pula uma fatura, o rótulo continua contando o mês que não existiu.
     """
     closing, due, day = card.get("closing_day"), card.get("due_day"), tx["date"]
-    if _known(card) and day and not (tx["bill_month"] and tx["inst_total"]):
+    if _known(card) and day and (not (tx["bill_month"] and tx["inst_total"]) or _own_date(tx)):
         base = first_of(day)
         skipped = _skipped(card)
         for step in (0, 1, 2, -1):
@@ -388,6 +417,8 @@ def card_purchases(card_id: str, txs: list[dict]) -> list[dict]:
 
 
 def bill_value(tx: dict) -> int:
+    if tx.get("void"):
+        return 0
     return -tx["amount_cents"] if tx["nature"] == "credit_card_refund" else tx["amount_cents"]
 
 
@@ -412,7 +443,7 @@ def installment_plans(card: dict, purchases: list[dict], today: date) -> list[di
     fallback = card_fallback_month(card, purchases, today)
     groups = defaultdict(list)
     for tx in purchases:
-        if tx["inst_total"] and tx["inst_number"]:
+        if tx["inst_total"] and tx["inst_number"] and not tx.get("settled"):
             groups[(fold(tx["description"]), tx["inst_total"], tx["amount_cents"])].append(tx)
     # Uma mesma compra costuma chegar com duas descrições ("MERCADOLIVRE*MERCADOLIVRE" na parcela 1 e
     # "MERCADOLIVRE*MERC" nas outras) e valores que diferem em centavos. Contá-las separadas dobra as parcelas.
@@ -471,8 +502,12 @@ def card_months(card: dict, purchases: list[dict], plans: list[dict], today: dat
     fallback = card_fallback_month(card, purchases, today)
     posted: dict[str, int] = defaultdict(int)
     variable_posted: dict[str, int] = defaultdict(int)
+    returned: dict[str, int] = defaultdict(int)
     for tx in purchases:
         month = bill_month_of(tx, card, fallback)
+        if tx.get("cancel_credit"):
+            returned[month] += tx["amount_cents"]
+            continue
         posted[month] += bill_value(tx)
         if not tx["inst_total"]:
             variable_posted[month] += bill_value(tx)
@@ -483,6 +518,7 @@ def card_months(card: dict, purchases: list[dict], plans: list[dict], today: dat
     start = add_months(first_of(today), -1)
     current = month_key(today)
     out = []
+    credit = 0
     for offset in range(count):
         month = month_key(add_months(start, offset))
         items = [{"name": plan["name"], "number": number, "total": plan["total"],
@@ -499,10 +535,127 @@ def card_months(card: dict, purchases: list[dict], plans: list[dict], today: dat
         known = _known(card)
         if known and month == month_key(add_months(first_of(known[-1]["due"]), 1)):
             posted_total = max(posted_total - known[-1]["credit_cents"], 0)  # sobra paga na fatura anterior abate esta
+        # Crédito de compra cancelada: abate esta fatura e, se passar do valor dela, o resto abate as seguintes.
+        credit += returned.get(month, 0)
+        used = min(credit, posted_total + projected)
+        credit -= used
+        posted_total, projected = posted_total - min(used, posted_total), projected - max(used - posted_total, 0)
         out.append({"month": month, "posted_cents": posted_total, "installments_cents": projected,
                     "estimated_cents": estimated, "total_cents": posted_total + projected + estimated, "open": is_open,
                     "closing_date": closes.isoformat() if closes else None, "locked": False, "items": items})
     return out
+
+
+# --------------------------------------------------------------------------- compra cancelada
+
+CANCEL_SETTLED, CANCEL_CREDIT = "settled", "credit"
+_CLOSE = 100  # centavos: a primeira parcela costuma diferir das outras em alguns
+
+
+def same_purchase(source: dict, purchases: list[dict]) -> list[dict]:
+    """A compra inteira, uma linha por parcela, a partir de qualquer uma delas.
+
+    A mesma compra chega com descrições e datas que variam entre as parcelas; o que não muda é o estabelecimento,
+    o total de parcelas e a data da compra.
+    """
+    if not source["inst_total"]:
+        return [source]
+    bought, key = source.get("purchase_date"), merchant_key(source["description"])
+
+    def matches(tx: dict) -> bool:
+        if (tx["nature"] != "credit_card_purchase" or tx["card_id"] != source["card_id"]
+                or tx["inst_total"] != source["inst_total"] or not tx["inst_number"]
+                or abs(tx["amount_cents"] - source["amount_cents"]) > max(_CLOSE, source["amount_cents"] // 50)):
+            return False
+        if bought and tx.get("purchase_date"):
+            return tx["purchase_date"] == bought and merchant_key(tx["description"]) == key
+        return fold(tx["description"]) == fold(source["description"])
+
+    parcels = {source["inst_number"]: source}
+    for tx in purchases:
+        if matches(tx):
+            parcels.setdefault(tx["inst_number"], tx)
+    return [parcels[number] for number in sorted(parcels, key=lambda n: n or 0)]
+
+
+def _parcels(card: dict, group: list[dict], fallback: str) -> list[tuple[str, int]]:
+    """(fatura, valor) de cada parcela da compra; as que o banco ainda não listou seguem o ritmo mensal."""
+    total = group[0]["inst_total"]
+    if not total:
+        return [(bill_month_of(group[0], card, fallback), group[0]["amount_cents"])]
+    seen = {tx["inst_number"]: (bill_month_of(tx, card, fallback), tx["amount_cents"]) for tx in group}
+    anchor = max(seen)
+    base, amount = parse_month(seen[anchor][0]), seen[anchor][1]
+    return [seen.get(number) or (month_key(add_months(base, number - anchor)), amount) for number in range(1, total + 1)]
+
+
+def cancellation(card: dict, group: list[dict], purchases: list[dict], today: date, on: date, mode: str) -> dict:
+    """O que muda nas faturas quando a compra `group` é cancelada em `on`.
+
+    `settled`: as parcelas que ainda viriam deixam de contar e volta só o que já tinha sido cobrado.
+    `credit`: volta o valor inteiro de uma vez e as parcelas seguem sendo cobradas.
+    Nos dois casos a compra termina custando zero. Se o banco já mandou o estorno, ele fica sem valor próprio
+    (contaria duas vezes) e só empresta a data.
+    """
+    fallback = card_fallback_month(card, purchases, today)
+    parcels = _parcels(card, group, fallback)
+    total = sum(cents for _, cents in parcels)
+    key, first = merchant_key(group[0]["description"]), group[0].get("purchase_date") or group[0]["date"]
+    probe = {"date": on, "bill_month": None, "inst_total": group[0]["inst_total"] or 1}
+    billed = sum(cents for month, cents in parcels if month < bill_month_of(probe, card, fallback))
+    likely = [cents for cents in (total, billed, group[0]["amount_cents"]) if cents]
+    refunds = [tx for tx in purchases if tx["nature"] == "credit_card_refund" and tx["date"] and (not first or tx["date"] >= first)
+               and (abs(tx["amount_cents"] - total) <= _CLOSE or (
+                   merchant_key(tx["description"]) == key and any(abs(tx["amount_cents"] - cents) <= _CLOSE for cents in likely)))]
+    if refunds:
+        probe["date"] = min(tx["date"] for tx in refunds)
+    month = bill_month_of(probe, card, fallback)
+    billed = sum(cents for parcel_month, cents in parcels if parcel_month < month)
+    return {
+        "month": month, "date": probe["date"], "mode": mode, "total_cents": total, "billed_cents": billed,
+        "billed_count": sum(1 for parcel_month, _ in parcels if parcel_month < month), "count": len(parcels),
+        "credit_cents": total if mode == CANCEL_CREDIT else billed,
+        "refund_ids": [tx["id"] for tx in refunds], "refund_cents": sum(tx["amount_cents"] for tx in refunds),
+    }
+
+
+def cancelled_groups(card: dict, purchases: list[dict], today: date) -> list[tuple[list[dict], dict]]:
+    """Cada compra cancelada do cartão: (parcelas, efeito nas faturas)."""
+    marked = [tx for tx in purchases if tx.get("cancelled_on") and tx["nature"] == "credit_card_purchase"]
+    ordered = sorted(purchases, key=lambda tx: not tx.get("cancelled_on"))
+    found, done = [], set()
+    for tx in marked:
+        if tx["id"] in done:
+            continue
+        group = same_purchase(tx, ordered)
+        done |= {row["id"] for row in group}
+        mode = CANCEL_CREDIT if tx.get("cancelled_mode") == CANCEL_CREDIT else CANCEL_SETTLED
+        found.append((group, cancellation(card, group, purchases, today, tx["cancelled_on"], mode)))
+    return found
+
+
+def invoice_purchases(card: dict, txs: list[dict], today: date) -> list[dict]:
+    """Compras e estornos do cartão, já com o efeito das compras canceladas: é o que forma as faturas."""
+    purchases = card_purchases(str(card["id"]), txs)
+    groups = cancelled_groups(card, purchases, today)
+    if not groups:
+        return purchases
+    fallback = card_fallback_month(card, purchases, today)
+    changed: dict[str, dict] = {}
+    credits = []
+    for group, effect in groups:
+        settled = effect["mode"] == CANCEL_SETTLED
+        for tx in group:
+            changed[tx["id"]] = {"cancelled_on": tx.get("cancelled_on") or effect["date"], "settled": settled,
+                                 "void": settled and bill_month_of(tx, card, fallback) >= effect["month"]}
+        for refund_id in effect["refund_ids"]:
+            changed[refund_id] = {"cancelled_on": effect["date"], "void": True, "hidden": True}
+        if effect["credit_cents"] > 0:
+            credits.append({**group[0], "id": f"cancel:{group[0]['id']}", "nature": "credit_card_refund", "type": "income",
+                            "amount_cents": effect["credit_cents"], "date": effect["date"], "bill_month": None,
+                            "inst_number": None, "inst_total": group[0]["inst_total"] or 1, "cancelled_on": effect["date"],
+                            "cancel_credit": True})
+    return [{**tx, **changed.get(tx["id"], {})} for tx in purchases] + credits
 
 
 def is_closed(card: dict, month: str, today: date) -> bool:

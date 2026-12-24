@@ -17,6 +17,7 @@ from app.connect import check_item_owner, registered_owner, router as connect_ro
 from app.current_sync import sync_all
 from app.dashboard import router as dashboard_router
 from app.invest import router as invest_router
+from app.purchases import router as purchases_router
 from app.database import supabase_client
 from app.mobile import _rows, _user_id, overview, router as mobile_router
 from app.pluggy import PluggyError
@@ -31,6 +32,7 @@ app.include_router(bills_router)
 app.include_router(cash_router)
 app.include_router(cardsbi_router)
 app.include_router(invest_router)
+app.include_router(purchases_router)
 app.include_router(dashboard_router)
 
 
