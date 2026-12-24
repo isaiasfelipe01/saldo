@@ -50,14 +50,64 @@ def _day(value) -> str | None:
     return str(value)[:10] if value else None
 
 
-def build(accounts: list[dict], investments: list[dict], txs: list[dict], today: date) -> dict:
-    def kind_of(a):
-        return str(a.get("type", "")).upper()
+def _kind_of(row: dict) -> str:
+    return str(row.get("type", "")).upper()
 
-    bank = sum(int(a.get("balance_cents") or 0) for a in accounts if kind_of(a) == "BANK")
-    cards = sum(int(a.get("balance_cents") or 0) for a in accounts if kind_of(a) == "CREDIT")
-    active = [a for a in accounts if kind_of(a) == "INVESTMENT" and int(a.get("balance_cents") or 0) > 0]
-    invested = sum(int(a["balance_cents"]) for a in active)
+
+def _institution(account: dict) -> str:
+    name = account.get("name") or ""
+    inst = account.get("institution_name") or ""
+    # Conexões pelo MeuPluggy chegam com a instituição "MeuPluggy"; o nome da conta diz o banco de verdade.
+    return name if inst.lower() == "meupluggy" and name else inst
+
+
+def reserved_positions(accounts: list[dict]) -> list[dict]:
+    """Caixinhas/cofrinhos: o banco informa dentro da conta corrente (`bankData.reservedBalances`), não como investimento."""
+    out = []
+    for account in accounts:
+        if _kind_of(account) != "BANK":
+            continue
+        bank_data = (account.get("raw_payload") or {}).get("bankData") or {}
+        for reserve in bank_data.get("reservedBalances") or []:
+            amounts = reserve.get("availableAmounts") or []
+            cents = sum(round(float(a.get("amount") or 0) * 100) for a in amounts)
+            if cents <= 0:
+                continue
+            pay = (amounts[0].get("remuneration") or {}) if amounts else {}
+            pct = pay.get("postFixedIndexerPercentage")
+            rate = f"{round(float(pct) * 100):d}% {pay.get('indexer') or 'CDI'}" if pct else None
+            out.append({"id": str(reserve.get("identification") or f"{account['id']}:{reserve.get('name')}"),
+                        "name": capitalize_name(reserve.get("name") or "Caixinha"), "institution_name": _institution(account),
+                        "subtype": "RESERVE", "rate_label": rate, "balance_cents": cents})
+    return out
+
+
+def capitalize_name(name: str) -> str:
+    return name if not name.isupper() else name.capitalize()
+
+
+def active_positions(accounts: list[dict], investments: list[dict]) -> list[dict]:
+    """O que está investido hoje: investimentos com saldo (tabela `investments`, atualizada a cada sincronização) e caixinhas.
+
+    As contas do tipo INVESTMENT em `financial_accounts` ficaram de um código antigo e não são mais atualizadas: não entram.
+    """
+    out = reserved_positions(accounts)
+    for row in investments:
+        raw = row.get("raw_payload") or {}
+        balance = int(row.get("balance_cents") or 0)
+        if balance <= 0 or str(row.get("status") or "").upper() == "TOTAL_WITHDRAWAL":
+            continue
+        out.append({"id": str(row["id"]), "name": raw.get("name") or row.get("name") or "Investimento",
+                    "institution_name": row.get("institution_name") or "", "subtype": raw.get("subtype") or row.get("type"),
+                    "rate_label": _rate_label(raw), "balance_cents": balance})
+    return out
+
+
+def build(accounts: list[dict], investments: list[dict], txs: list[dict], today: date) -> dict:
+    bank = sum(int(a.get("balance_cents") or 0) for a in accounts if _kind_of(a) == "BANK")
+    cards = sum(int(a.get("balance_cents") or 0) for a in accounts if _kind_of(a) == "CREDIT")
+    active = active_positions(accounts, investments)
+    invested = sum(p["balance_cents"] for p in active)
 
     flows = [{"id": str(t["id"]), "date": _day(t["transaction_date"]), "name": (t.get("description") or "Movimentação").strip(),
               "kind": _kind(t), "amount_cents": abs(int(t.get("amount_cents") or 0))} for t in txs if t.get("transaction_date")]
@@ -77,9 +127,7 @@ def build(accounts: list[dict], investments: list[dict], txs: list[dict], today:
 
     this_month = pl.month_key(today)
     year_start = first.isoformat()
-    positions = [{"id": str(a["id"]), "name": a.get("name") or "Investimento", "institution_name": a.get("institution_name") or "",
-                  "subtype": a.get("subtype"), "balance_cents": int(a["balance_cents"]),
-                  "share": round(int(a["balance_cents"]) / invested, 4) if invested else 0} for a in active]
+    positions = [{**p, "share": round(p["balance_cents"] / invested, 4) if invested else 0} for p in active]
     positions.sort(key=lambda p: -p["balance_cents"])
 
     closed = []
@@ -90,7 +138,7 @@ def build(accounts: list[dict], investments: list[dict], txs: list[dict], today:
                 "institution_name": row.get("institution_name") or "", "subtype": raw.get("subtype") or row.get("type"),
                 "rate_label": _rate_label(raw), "purchase_date": _day(raw.get("purchaseDate")), "due_date": _day(raw.get("dueDate")),
                 "balance_cents": balance, "status": row.get("status") or raw.get("status")}
-        if balance <= 0:
+        if balance <= 0 or str(item["status"] or "").upper() == "TOTAL_WITHDRAWAL":
             closed.append(item)
     closed.sort(key=lambda c: c["purchase_date"] or "", reverse=True)
 

@@ -14,6 +14,7 @@ from app import planner as pl
 from app import rules
 from app.bills import _now, _select, _views, invalidate, refresh
 from app.database import supabase_client
+from app.invest import active_positions
 from app.mobile import _rows, _user_id
 
 router = APIRouter(prefix="/v2", tags=["fluxo de caixa"])
@@ -65,7 +66,8 @@ def dashboard(days: int = Query(5, ge=1, le=30), user_id: str = Depends(_user_id
     views = _views(ctx)
     accounts = _rows("financial_accounts", user_id)
     balance = sum(int(a.get("balance_cents") or 0) for a in accounts if str(a.get("type", "")).upper() == "BANK")
-    invested = sum(int(a.get("balance_cents") or 0) for a in accounts if str(a.get("type", "")).upper() == "INVESTMENT")
+    positions = active_positions(accounts, _rows("investments", user_id))
+    invested = sum(p["balance_cents"] for p in positions)
     categories = _rows("categories", user_id)
     names = {str(row["id"]): row.get("name") or "" for row in categories}
     incomes = _incomes(user_id)
@@ -97,10 +99,8 @@ def dashboard(days: int = Query(5, ge=1, le=30), user_id: str = Depends(_user_id
         "forecast": {"date": month_end.isoformat(), "incomes_cents": expected_in,
                      "cents": balance + expected_in - living["remaining_cents"]},
         "living_cost": living,
-        "investments": [{"id": str(a["id"]), "name": a.get("name") or "Investimento",
-                         "institution_name": a.get("institution_name") or "", "subtype": a.get("subtype"),
-                         "balance_cents": int(a.get("balance_cents") or 0)}
-                        for a in accounts if str(a.get("type", "")).upper() == "INVESTMENT"],
+        "investments": [{"id": p["id"], "name": p["name"], "institution_name": p["institution_name"], "subtype": p["subtype"],
+                         "balance_cents": p["balance_cents"]} for p in positions],
         "due_soon": fl.due_soon(views, days),
         "cards": cards, "cards_used_cents": used, "cards_limit_cents": limit,
         "spend": fl.spend_compare(ctx["txs"], today, skip, fl.daily_skip_categories(categories, ctx["bills"])),
